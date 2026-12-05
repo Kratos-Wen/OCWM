@@ -1,0 +1,30 @@
+# Upstream : https://github.com/Kratos-Wen/IMPACT
+# Commit   : 4fed5faa5f05f7aece55712e458defa1f372b248
+# Applies to: third_party/ltcontext (LTContext of the benchmark)
+# Change   : --keep-data-paths keeps the DATA.* paths given in the config / on the command line (no IMPACT layout overrides).
+# Apply    : git apply <this file>   (from the root of a clean checkout of the commit; see apply_patches.py)
+diff --git a/third_party/ltcontext/run_net.py b/third_party/ltcontext/run_net.py
+--- a/third_party/ltcontext/run_net.py
++++ b/third_party/ltcontext/run_net.py
+@@ -71,6 +71,8 @@
+ 
+ 
+ def _apply_impact_overrides(cfg: CfgNode, args):
++    if getattr(args, "keep_data_paths", False):
++        return
+     if str(cfg.TRAIN.DATASET).lower() != "impact":
+         return
+ 
+@@ -179,6 +181,12 @@
+         type=str,
+     )
+     parser.add_argument(
++        "--keep-data-paths",
++        dest="keep_data_paths",
++        help="Use the DATA.* paths of the config and the command line as given (no IMPACT layout overrides).",
++        action="store_true",
++    )
++    parser.add_argument(
+         "--impact-split",
+         dest="impact_split",
+         help="Override IMPACT split id.",

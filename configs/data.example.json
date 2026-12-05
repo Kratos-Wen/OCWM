@@ -1,0 +1,32 @@
+{
+  "impact": {
+    "annotations": "${OCWM_DATA_ROOT}/impact/annotations/ASR/annotations",
+    "observations": {
+      "S1": {"classifier": "${OCWM_RUN_ROOT}/impact_S1/observations/{recording}.npz", "classifier_key": "config_prob",
+             "features": "${OCWM_RUN_ROOT}/impact_S1/hand_features/{recording}.npz", "features_key": "hands",
+             "vocabulary": "${OCWM_RUN_ROOT}/impact_S1/classes.json"},
+      "S2": {"classifier": "${OCWM_RUN_ROOT}/impact_S2/observations/{recording}.npz", "classifier_key": "config_prob",
+             "features": "${OCWM_RUN_ROOT}/impact_S2/hand_features/{recording}.npz", "features_key": "hands",
+             "vocabulary": "${OCWM_RUN_ROOT}/impact_S2/classes.json"}
+    }
+  },
+  "industreal": {
+    "annotations": "${OCWM_DATA_ROOT}/industreal/annotations",
+    "labels": "${OCWM_DATA_ROOT}/industreal/labels",
+    "frame_counts": "${OCWM_DATA_ROOT}/industreal/features/meta",
+    "observations": {
+      "official": {"classifier": "${OCWM_RUN_ROOT}/industreal/observations/{recording}.npz", "classifier_key": "config_prob",
+                   "features": "${OCWM_RUN_ROOT}/industreal/hand_features/{recording}.npz", "features_key": "hands",
+                   "file_name": "{recording}"}
+    }
+  },
+  "captaincook4d": {
+    "annotations": "${OCWM_DATA_ROOT}/captaincook4d/annotations",
+    "frame_counts": "${OCWM_DATA_ROOT}/captaincook4d/features/meta",
+    "observations": {
+      "official": {"classifier": "${OCWM_RUN_ROOT}/captaincook4d/observations/{recording}.npz", "classifier_key": "config_prob",
+                   "features": "${OCWM_RUN_ROOT}/captaincook4d/hand_features/{recording}.npz", "features_key": "hands",
+                   "file_name": "{recording}"}
+    }
+  }
+}

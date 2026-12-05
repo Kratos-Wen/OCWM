@@ -1,0 +1,873 @@
+# Upstream : https://github.com/gongda0e/ActFusion
+# Commit   : 00ba6c1df0ac30cfcb90110278dd3616a589ced4
+# Applies to: repository root (ActFusion)
+# Change   : Multi-task ActFusion: concatenated per-family blocks (softmax, or sigmoid for error types), masked per-block losses, block-wise
+# selection on the configuration block, config seed. Apply to a clean checkout (not on top of actfusion.patch).
+# Apply    : git apply <this file>   (from the root of a clean checkout of the commit; see apply_patches.py)
+diff --git a/main.py b/main.py
+--- a/main.py
++++ b/main.py
+@@ -9,6 +9,8 @@
+ from src.dataset import get_data_dict, VideoFeatureDataset
+ from src.utils import load_config_file, read_mapping_dict
+ from src.trainer import Trainer
++from src.dataset import get_data_dict_multi, MultiVideoFeatureDataset   # MULTI
++from src.trainer_multi import MultiTrainer                              # MULTI
+ 
+ import wandb
+ import random
+@@ -34,6 +36,7 @@
+     parser.add_argument('--test', action='store_true', help='only test mode')
+     parser.add_argument('--result_dir', type=str, default='actfusion')
+     parser.add_argument('--ckpt', action='store_true', help='inference with checkpoint models')
++    parser.add_argument('--tas-only', action='store_true', help='skip long-term anticipation inference')
+ 
+     args = parser.parse_args()
+ 
+@@ -48,6 +51,11 @@
+     naming = args.result_dir
+     device = torch.device('cuda')
+ 
++    # MULTI: fixed seed from the config (released: seeding commented out above)
++    if 'seed' in all_params:
++        seed = int(all_params['seed'])
++        random.seed(seed); np.random.seed(seed); torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
++
+     if all_params['dataset_name'] == '50salads':
+         wandb.init(project='50s_diffusion_integrate')
+     elif all_params['dataset_name'] == 'gtea':
+@@ -60,6 +68,38 @@
+     wandb.config.update(all_params, allow_val_change=True)
+ 
+     feature_dir = os.path.join(root_data_dir, dataset_name, 'features')
++    if 'label_groups' in all_params:
++        # MULTI: one network on several per-frame label families; diffusion target = concatenated one-hot blocks
++        ds_dir = os.path.join(root_data_dir, dataset_name)
++        groups = []
++        for gr in all_params['label_groups']:
++            names = [l.split(maxsplit=1)[1].strip() for l in open(os.path.join(ds_dir, gr['mapping'])) if l.strip()]
++            groups.append((gr['name'], os.path.join(ds_dir, gr['gt']), names, gr.get('type', 'softmax'),
++                           os.path.join(ds_dir, gr['mask']) if gr.get('mask') else None))
++        class_nums = [len(g[2]) for g in groups]; class_types = [g[3] for g in groups]
++        selection = all_params.get('checkpoint_selection', 'tas'); assert selection in ('tas', 'last')
++        split = args.split
++        train_video_list = [i.split('.')[0] for i in np.loadtxt(os.path.join(ds_dir, 'splits', f'train.split{split}.bundle'), dtype=str, ndmin=1)]
++        eval_list = [i.split('.')[0] for i in np.loadtxt(heldout_split_file if args.test else selection_split_file, dtype=str, ndmin=1)]
++        trainer = MultiTrainer(dict(encoder_params), dict(decoder_params), dict(diffusion_params),
++            groups, sample_rate, temporal_aug, set_sampling_seed, postprocess, device=device, args=args)
++        trainer.selection = selection
++        result_path = os.path.join('result', naming, dataset_name, 'split' + str(split))
++        if args.test:
++            model_path = os.path.join(result_path, 'best_tas_model.pth' if selection == 'tas' else 'last_model.pth')
++            print("model loaded:", model_path)
++            test_ds = MultiVideoFeatureDataset(get_data_dict_multi(feature_dir, groups, eval_list, sample_rate, temporal_aug,
++                boundary_smooth, use_labels=False), class_nums, mode='test', class_types=class_types)       # test pass: no label file is read
++            trainer.test(test_ds, 'decoder-agg', device, None, result_dir=result_path, model_path=model_path, args=args,
++                all_params=all_params, obs_p=1.0, evaluate=False, save_npz=True)
++        else:
++            train_dd = get_data_dict_multi(feature_dir, groups, train_video_list, sample_rate, temporal_aug, boundary_smooth)
++            val_ds = None if selection == 'last' else MultiVideoFeatureDataset(get_data_dict_multi(feature_dir, groups, eval_list, sample_rate,
++                temporal_aug, boundary_smooth), class_nums, mode='test', class_types=class_types)   # 'last': no validation set loaded
++            trainer.train(MultiVideoFeatureDataset(train_dd, class_nums, mode='train', class_types=class_types), None,
++                val_ds, loss_weights, class_weighting, soft_label, num_epochs, batch_size, learning_rate, weight_decay,
++                label_dir=None, result_dir=result_path, log_freq=log_freq, log_train_results=False, args=args, all_params=all_params)
++        raise SystemExit(0)
+     label_dir = os.path.join(root_data_dir, dataset_name, 'groundTruth')
+     mapping_file = os.path.join(root_data_dir, dataset_name, 'mapping.txt')
+ 
+@@ -73,8 +113,12 @@
+ 
+     train_video_list = np.loadtxt(os.path.join(
+         root_data_dir, dataset_name, 'splits', f'train.split{split}.bundle'), dtype=str)
+-    test_video_list = np.loadtxt(os.path.join(
+-        root_data_dir, dataset_name, 'splits', f'test.split{split}.bundle'), dtype=str)
++    default_test = os.path.join(
++        root_data_dir, dataset_name, 'splits', f'test.split{split}.bundle')
++    evaluation_split = (
++        heldout_split_file if args.test else selection_split_file
++    ) if ('heldout_split_file' in all_params and 'selection_split_file' in all_params) else default_test
++    test_video_list = np.loadtxt(evaluation_split, dtype=str)
+ 
+     train_video_list = [i.split('.')[0] for i in train_video_list]
+     test_video_list = [i.split('.')[0] for i in test_video_list]
+@@ -119,7 +163,14 @@
+         if args.ckpt:
+             model_path = os.path.join('ckpt', dataset_name, 'split'+str(args.split)+'.model')
+         else:
+-            model_path = os.path.join('result', args.result_dir, dataset_name, 'split'+str(args.split), 'best_combined_model.pth')
++            checkpoint_name = (
++                'best_tas_model.pth'
++                if all_params.get('checkpoint_selection', 'tas') == 'tas'
++                else 'best_combined_model.pth'
++            )
++            model_path = os.path.join(
++                'result', args.result_dir, dataset_name, 'split'+str(args.split), checkpoint_name
++            )
+         print("model loaded:", model_path)
+         result_path = os.path.join('result', args.result_dir, dataset_name, 'split'+str(args.split))
+ 
+@@ -129,13 +180,14 @@
+             test_test_dataset, mode, device, label_dir,
+             result_dir=result_path, model_path=model_path, args=args, all_params=all_params, obs_p=1.0)
+         
+-        print("LTA inference")
+-        obs_ps = [0.2, 0.3]
+-        for obs_p in obs_ps:
+-            print("LTA inference: obs_p", obs_p)
+-            test_result_dict = trainer.test(
+-                test_test_dataset, mode, device, label_dir, args=args,
+-                result_dir=result_path, model_path=model_path, all_params=all_params, obs_p=obs_p)
++        if not args.tas_only:
++            print("LTA inference")
++            obs_ps = [0.2, 0.3]
++            for obs_p in obs_ps:
++                print("LTA inference: obs_p", obs_p)
++                test_result_dict = trainer.test(
++                    test_test_dataset, mode, device, label_dir, args=args,
++                    result_dir=result_path, model_path=model_path, all_params=all_params, obs_p=obs_p)
+     else:
+         trainer.train(train_train_dataset, train_test_dataset, test_test_dataset,
+             loss_weights, class_weighting, soft_label,
+diff --git a/src/dataset.py b/src/dataset.py
+--- a/src/dataset.py
++++ b/src/dataset.py
+@@ -189,3 +189,117 @@
+         return feature, label, boundary, video
+ 
+ 
++
++
++############# Multi-head (one one-hot block per label group) #################
++# Added for ActFusion_multi.  A stream without a file for a group gets ids = -100 and mask = 0 for that group.
++
++def read_label_names(event_file):
++    with open(event_file) as f:
++        return [l.strip() for l in f if l.strip()]
++
++def get_boundary_seq_safe(event_seq, boundary_smooth=None):
++    # get_boundary_seq asserts at least one boundary (min of an empty list raises); a constant-label stream has none -> zeros.
++    _, start_times, _ = get_labels_start_end_time([str(int(i)) for i in event_seq])
++    if len(start_times) < 2:
++        return np.zeros_like(event_seq)
++    return get_boundary_seq(event_seq, boundary_smooth)
++
++def get_data_dict_multi(feature_dir, groups, video_list, sample_rate=4, temporal_aug=True, boundary_smooth=None, use_labels=True):
++    """groups: list of (name, label_dir, event_list, type, mask_dir); type 'softmax' (txt, one class name per frame) or 'sigmoid'
++    (multi-label: <label_dir>/<v>.npy (T,K) multi-hot + <mask_dir>/<v>.npy; a frame is supervised iff mask & multi-hot.sum > 0, stored as
++    the bit-packed integer sum_k 2^k y_k, -100 elsewhere; no boundary target).  use_labels=False (test pass): no label file is opened."""
++    assert(sample_rate > 0)
++    G = len(groups)
++    data_dict = {}
++    print(f'Loading Dataset (multi-head, {G} groups, labels={use_labels}) ...')
++    for video in tqdm(video_list):
++        feature = np.load(os.path.join(feature_dir, '{}.npy'.format(video)), allow_pickle=True)
++        if len(feature.shape) == 3:
++            feature = np.swapaxes(feature, 0, 1)
++        elif len(feature.shape) == 2:
++            feature = np.swapaxes(feature, 0, 1)
++            feature = np.expand_dims(feature, 0)
++        else:
++            raise Exception('Invalid Feature.')
++        frame_num = feature.shape[1]
++
++        event_seq_raw = np.full((G, frame_num), -100.0)
++        boundary_seq_raw = np.zeros((G, frame_num))
++        mask = np.zeros((G,))
++        for g, (name, label_dir, event_list, gtype, mask_dir) in enumerate(groups):
++            if gtype == 'sigmoid':
++                y_file = os.path.join(label_dir, '{}.npy'.format(video))
++                if not (use_labels and os.path.exists(y_file)):
++                    continue
++                y = np.load(y_file).astype(np.int64); fm = np.load(os.path.join(mask_dir, '{}.npy'.format(video))).astype(bool)
++                assert y.shape == (frame_num, len(event_list)) and len(fm) == frame_num, (video, name, y.shape, len(fm), frame_num)
++                fm = fm & (y.sum(1) > 0)
++                event_seq_raw[g] = np.where(fm, (y << np.arange(y.shape[1])).sum(1), -100).astype(float)
++                mask[g] = 1.0
++                continue
++            event_file = os.path.join(label_dir, '{}.txt'.format(video))
++            if not (use_labels and os.path.exists(event_file)):
++                continue
++            event = read_label_names(event_file)
++            assert len(event) == frame_num, (video, name, len(event), frame_num)
++            lut = {e: i for i, e in enumerate(event_list)}
++            event_seq_raw[g] = np.array([lut.get(e, -100) for e in event], dtype=float)  # unknown name -> frame excluded
++            boundary_seq_raw[g] = get_boundary_seq_safe(event_seq_raw[g], boundary_smooth)
++            mask[g] = 1.0
++
++        offsets = range(sample_rate) if temporal_aug else [0]
++        data_dict[video] = {
++            'feature': [torch.from_numpy(feature[:, o::sample_rate, :]).float() for o in offsets],
++            'event_seq_raw': torch.from_numpy(event_seq_raw).float(),                       # G x T
++            'event_seq_ext': [torch.from_numpy(event_seq_raw[:, o::sample_rate]).float() for o in offsets],
++            'boundary_seq_raw': torch.from_numpy(boundary_seq_raw).float(),
++            'boundary_seq_ext': [torch.from_numpy(boundary_seq_raw[:, o::sample_rate]).float() for o in offsets],
++            'label_mask': torch.from_numpy(mask).float(),                                    # G
++            'full_len': frame_num,
++        }
++    return data_dict
++
++
++class MultiVideoFeatureDataset(Dataset):
++    def __init__(self, data_dict, class_nums, mode, class_types=None):
++        super(MultiVideoFeatureDataset, self).__init__()
++        assert(mode in ['train', 'test'])
++        self.data_dict = data_dict
++        self.class_nums = list(class_nums)
++        self.class_types = list(class_types) if class_types is not None else ['softmax'] * len(self.class_nums)
++        self.mode = mode
++        self.video_list = [i for i in self.data_dict.keys()]
++
++    def get_class_weights(self):
++        # same formula as VideoFeatureDataset.get_class_weights, per group, over streams that carry the group
++        out = []
++        for g, C in enumerate(self.class_nums):
++            if self.class_types[g] == 'sigmoid':     # bit-packed multi-hot: no CE class weights
++                out.append(np.ones((C,))); continue
++            seqs = [self.data_dict[v]['event_seq_raw'][g].numpy() for v in self.video_list if self.data_dict[v]['label_mask'][g] > 0]
++            full = np.concatenate(seqs) if seqs else np.zeros((0,))
++            counts = np.array([(full == c).sum() for c in range(C)], dtype=float)
++            out.append(counts.sum() / ((counts + 10) * C))
++        return out
++
++    def __len__(self):
++        return len(self.video_list)
++
++    def __getitem__(self, idx):
++        video = self.video_list[idx]
++        d = self.data_dict[video]
++        if self.mode == 'train':
++            temporal_rid = random.randint(0, len(d['feature']) - 1)
++            feature = d['feature'][temporal_rid]
++            label = d['event_seq_ext'][temporal_rid]          # G x T
++            boundary = d['boundary_seq_ext'][temporal_rid].clone()
++            spatial_rid = random.randint(0, feature.shape[0] - 1)
++            feature = feature[spatial_rid].T                  # F x T
++            mx = boundary.max(1, keepdim=True)[0]
++            boundary = boundary / torch.where(mx > 0, mx, torch.ones_like(mx))   # normalize again (guard all-zero rows)
++        else:
++            feature = [torch.swapaxes(i, 1, 2) for i in d['feature']]
++            label = d['event_seq_raw']                        # G x T
++            boundary = [i.unsqueeze(0) for i in d['boundary_seq_ext']]
++        return feature, label, boundary, d['label_mask'], video
+diff --git a/src/model/actfusion.py b/src/model/actfusion.py
+--- a/src/model/actfusion.py
++++ b/src/model/actfusion.py
+@@ -51,6 +51,10 @@
+     betas = 1 - (alphas_cumprod[1:] / alphas_cumprod[:-1])
+     return torch.clip(betas, 0, 0.999)
+ 
++def block_softmax(x, splits, types=None):  # MULTI: softmax inside each label-group block of the class axis (sigmoid for multi-label blocks)
++    types = types or ['softmax'] * len(splits)
++    return torch.cat([torch.sigmoid(b) if ty == 'sigmoid' else F.softmax(b, 1) for b, ty in zip(torch.split(x, splits, dim=1), types)], 1)
++
+ def normalize(x, scale): # [0,1] > [-scale, scale]
+     x = (x * 2 - 1.) * scale
+     return x
+@@ -60,11 +64,15 @@
+     return x
+ 
+ class ActFusion(nn.Module):
+-    def __init__(self, encoder_params, decoder_params, diffusion_params, num_classes, device, args=None):
++    def __init__(self, encoder_params, decoder_params, diffusion_params, num_classes, device, args=None, class_splits=None, class_types=None):
+         super(ActFusion, self).__init__()
+ 
+         self.device = device
+         self.num_classes = num_classes
++        # MULTI: class axis = concatenation of one block per label group; sizes in class_splits (sum = num_classes)
++        self.class_splits = list(class_splits) if class_splits is not None else [num_classes]
++        assert sum(self.class_splits) == num_classes
++        self.class_types = list(class_types) if class_types is not None else ['softmax'] * len(self.class_splits)   # 'softmax' | 'sigmoid'
+ 
+         timesteps = diffusion_params['timesteps']
+         betas = cosine_beta_schedule(timesteps)  # torch.Size([1000])
+@@ -158,7 +166,7 @@
+ 
+         assert(x_m.max() <= 1 and x_m.min() >= 0)
+         x_start = self.decoder(backbone_feats, t, x_m.float()) # torch.Size([1, C, T])
+-        x_start = F.softmax(x_start, 1)
++        x_start = block_softmax(x_start, self.class_splits, self.class_types)   # MULTI: per-block softmax/sigmoid (was F.softmax over all classes)
+         assert(x_start.max() <= 1 and x_start.min() >= 0)
+ 
+         x_start = normalize(x_start, self.scale)                              # [-scale, +scale]
+@@ -338,6 +346,87 @@
+         return loss_dict
+ 
+ 
++    def get_training_loss_multi(self, video_feats, event_gt, event_ids, boundary_gt, label_mask,
++          encoder_ce_criteria, encoder_mse_criterion, decoder_ce_criteria, decoder_mse_criterion, decoder_boundary_criterion,
++          soft_label, args=None):
++        """MULTI version of get_training_loss.  event_gt: 1 x sum(C_g) x T (one one-hot block per group, zeros where masked);
++        event_ids: 1 x G x T (-100 = no label); boundary_gt: 1 x G x T; label_mask: G (1 = stream has the group's file).
++        Every loss term of the released get_training_loss is computed per block with that block's (log-)softmax and multiplied by
++        the block's mask; the returned terms are the sums over blocks.  The conditioning masks (boundary03-, segment=1) use the
++        first available block in group order (= the primary block whenever present)."""
++        if self.use_instance_norm:
++            video_feats = self.ins_norm(video_feats)
++        splits = self.class_splits
++        offs = np.concatenate([[0], np.cumsum(splits)])
++        avail = [g for g in range(len(splits)) if float(label_mask[g]) > 0 and self.class_types[g] == 'softmax']
++        assert len(avail) > 0, 'stream without any single-label group in the training split'
++        cg = avail[0]
++        cond_event = event_gt[:, offs[cg]:offs[cg + 1]]
++        cond_boundary = boundary_gt[:, cg:cg + 1]
++
++        cond_type = random.choice(self.cond_types)
++        input_feats, feature_mask = self.mask(video_feats, cond_event, cond_boundary, cond_type, args)
++        encoder_out, backbone_feats = self.encoder(input_feats, get_features=True, mask=feature_mask)
++
++        event_diffused, noise, t = self.prepare_targets(event_gt)
++        event_out = self.decoder(backbone_feats, t, event_diffused.float())
++
++        zero = torch.zeros((), device=self.device)
++        tot = {k: zero for k in ['encoder_ce_loss', 'encoder_mse_loss', 'encoder_boundary_loss', 'decoder_ce_loss', 'decoder_mse_loss', 'decoder_boundary_loss']}
++        per_block = {}
++        for g in range(len(splits)):
++            m = float(label_mask[g])
++            if m == 0:      # masked block: all its terms are multiplied by 0 (skipped, identical gradient)
++                continue
++            sl = slice(int(offs[g]), int(offs[g + 1])); C = splits[g]
++            gt_b, enc_b, dec_b = event_gt[:, sl], encoder_out[:, sl], event_out[:, sl]
++            ids_b = event_ids[:, g].reshape(-1).long()
++            if self.class_types[g] == 'sigmoid':
++                # MULTI multi-label block: masked BCE (sum over types, mean over supervised frames) instead of soft-label CE;
++                # smoothing = released clamped MSE on the Bernoulli log-probs (log p, log 1-p) of adjacent supervised frames;
++                # no boundary term (the released one is a softmax similarity).  Unsupervised frames contribute nothing.
++                valid = (ids_b >= 0).float()
++                nv = valid.sum()
++                if nv == 0:
++                    continue
++                enc_ce = (F.binary_cross_entropy_with_logits(enc_b, gt_b, reduction='none').sum(1)[0] * valid).sum() / nv
++                dec_ce = (F.binary_cross_entropy_with_logits(dec_b, gt_b, reduction='none').sum(1)[0] * valid).sum() / nv
++                pv = valid[1:] * valid[:-1]; npv = pv.sum().clamp(min=1)
++                def bern_lp(z):
++                    return torch.cat([F.logsigmoid(z), F.logsigmoid(-z)], 1)
++                enc_mse = (torch.clamp(encoder_mse_criterion(bern_lp(enc_b[:, :, 1:]), bern_lp(enc_b.detach()[:, :, :-1])), min=0, max=16).mean(1)[0] * pv).sum() / npv
++                dec_mse = (torch.clamp(decoder_mse_criterion(bern_lp(dec_b[:, :, 1:]), bern_lp(dec_b.detach()[:, :, :-1])), min=0, max=16).mean(1)[0] * pv).sum() / npv
++                terms = {'encoder_ce_loss': enc_ce, 'encoder_mse_loss': enc_mse, 'encoder_boundary_loss': zero,
++                         'decoder_ce_loss': dec_ce, 'decoder_mse_loss': dec_mse, 'decoder_boundary_loss': zero}
++                for k, v in terms.items():
++                    tot[k] = tot[k] + m * v
++                per_block[g] = terms
++                continue
++            if soft_label is None:
++                enc_ce = encoder_ce_criteria[g](enc_b.transpose(2, 1).contiguous().view(-1, C), ids_b)
++                dec_ce = decoder_ce_criteria[g](dec_b.transpose(2, 1).contiguous().view(-1, C), ids_b)
++            else:
++                soft = torch.clone(gt_b).float().cpu().numpy()
++                for i in range(soft.shape[1]):
++                    soft[0, i] = gaussian_filter1d(soft[0, i], soft_label)
++                soft = torch.from_numpy(soft).to(self.device)
++                enc_ce = (- soft * F.log_softmax(enc_b, 1)).sum(0).sum(0)
++                dec_ce = (- soft * F.log_softmax(dec_b, 1)).sum(0).sum(0)
++            enc_mse = torch.clamp(encoder_mse_criterion(
++                F.log_softmax(enc_b[:, :, 1:], dim=1), F.log_softmax(enc_b.detach()[:, :, :-1], dim=1)), min=0, max=16).mean()
++            dec_mse = torch.clamp(decoder_mse_criterion(
++                F.log_softmax(dec_b[:, :, 1:], dim=1), F.log_softmax(dec_b.detach()[:, :, :-1], dim=1)), min=0, max=16).mean()
++            dec_boundary = 1 - torch.einsum('bicl,bcjl->bijl',
++                F.softmax(dec_b[:, None, :, 1:], 2), F.softmax(dec_b[:, :, None, :-1].detach(), 1)).squeeze(1)
++            dec_bd = decoder_boundary_criterion(dec_boundary, boundary_gt[:, g:g + 1, 1:]).mean()
++            terms = {'encoder_ce_loss': enc_ce.mean(), 'encoder_mse_loss': enc_mse, 'encoder_boundary_loss': zero,
++                     'decoder_ce_loss': dec_ce.mean(), 'decoder_mse_loss': dec_mse, 'decoder_boundary_loss': dec_bd}
++            for k, v in terms.items():
++                tot[k] = tot[k] + m * v
++            per_block[g] = terms
++        return tot, per_block
++
++
+     @torch.no_grad()
+     def ddim_sample(self, video_feats, seed=None, full_len=None, args=None):
+ 
+diff --git a/src/trainer_multi.py b/src/trainer_multi.py
+new file mode 100644
+--- /dev/null
++++ b/src/trainer_multi.py
+@@ -0,0 +1,351 @@
++"""MULTI: multi-head variant of src/trainer.py (Trainer).  Same optimisation loop (Adam, batch_size=1 loader with gradient
++accumulation over `batch_size` streams, log_freq validation, latest.pt resume), same inference (decoder-agg DDIM over the
++sample_rate temporal offsets, median post-processing, restore_full_sequence).  Differences are marked '# MULTI'."""
++import wandb
++import os
++from torch import optim
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++from torch.utils.tensorboard import SummaryWriter
++from scipy.ndimage import median_filter
++import numpy as np
++from tqdm import tqdm
++
++from .dataset import restore_full_sequence
++from .model.actfusion import ActFusion, block_softmax
++from .utils import func_eval
++
++
++def ids_to_onehot(ids, C):
++    # MULTI: ids 1 x T (-100 = no label) -> 1 x C x T one-hot with zero rows at unlabeled frames
++    valid = (ids >= 0)
++    oh = F.one_hot(ids.clamp(min=0).long(), num_classes=C).permute(0, 2, 1).float()
++    return oh * valid.unsqueeze(1).float()
++
++
++def bits_to_multihot(ids, K):
++    # MULTI: bit-packed multi-hot ids 1 x T (-100 = unsupervised frame) -> 1 x K x T multi-hot, zero columns at unsupervised frames
++    valid = (ids >= 0)
++    b = (ids.clamp(min=0).long().unsqueeze(1) >> torch.arange(K, device=ids.device).view(1, K, 1)) & 1
++    return b.float() * valid.unsqueeze(1).float()
++
++
++class MultiTrainer:
++    def __init__(self, encoder_params, decoder_params, diffusion_params,
++        groups, sample_rate, temporal_aug, set_sampling_seed, postprocess, device, args=None):
++        # MULTI: groups = list of (name, label_dir, event_list, type, mask_dir); first = primary; type 'softmax' | 'sigmoid'
++        self.device = device
++        self.groups = groups
++        self.group_names = [g[0] for g in groups]
++        self.event_lists = [g[2] for g in groups]
++        self.class_types = [g[3] for g in groups]
++        assert self.class_types[0] == 'softmax', 'primary group must be single-label'
++        self.selection = 'tas'                                          # set by main from checkpoint_selection ('tas' | 'last')
++        self.class_splits = [len(e) for e in self.event_lists]
++        self.offsets = np.concatenate([[0], np.cumsum(self.class_splits)]).astype(int)
++        self.num_classes = int(sum(self.class_splits))
++        self.encoder_params = encoder_params
++        self.decoder_params = decoder_params
++        self.sample_rate = sample_rate
++        self.temporal_aug = temporal_aug
++        self.set_sampling_seed = set_sampling_seed
++        self.postprocess = postprocess
++        self.args = args
++
++        self.model = ActFusion(encoder_params, decoder_params, diffusion_params, self.num_classes, self.device, args,
++                               class_splits=self.class_splits, class_types=self.class_types)
++        wandb.watch(self.model)
++        print('Model Size: ', sum(p.numel() for p in self.model.parameters()))
++        print('Label groups:', ', '.join(f'{n}({c}{",sigmoid" if t == "sigmoid" else ""})' for n, c, t in zip(self.group_names, self.class_splits, self.class_types)), '| primary =', self.group_names[0])
++
++        self.best_tas_acc = 0.0
++        self.best_tas_metrics = None
++
++    def build_event_gt(self, label):
++        # label: 1 x G x T ids -> 1 x sum(C) x T
++        return torch.cat([bits_to_multihot(label[:, g], C) if self.class_types[g] == 'sigmoid' else ids_to_onehot(label[:, g], C)
++                          for g, C in enumerate(self.class_splits)], 1)
++
++    def train(self, train_train_dataset, train_test_dataset, test_test_dataset, loss_weights, class_weighting, soft_label,
++              num_epochs, batch_size, learning_rate, weight_decay, label_dir, result_dir, log_freq, log_train_results=True, args=None,
++              all_params=None):
++
++        device = self.device
++        self.model.to(device)
++
++        optimizer = optim.Adam(self.model.parameters(), lr=learning_rate, weight_decay=weight_decay)
++        optimizer.zero_grad()
++
++        restore_epoch = -1
++        step = 1
++
++        if os.path.exists(result_dir):
++            if 'latest.pt' in os.listdir(result_dir):
++                if os.path.getsize(os.path.join(result_dir, 'latest.pt')) > 0:
++                    saved_state = torch.load(os.path.join(result_dir, 'latest.pt'))
++                    self.model.load_state_dict(saved_state['model'])
++                    optimizer.load_state_dict(saved_state['optimizer'])
++                    restore_epoch = saved_state['epoch']
++                    step = saved_state['step']
++                    self.best_tas_acc = float(saved_state.get('best_tas_acc', self.best_tas_acc))
++                    self.best_tas_metrics = saved_state.get('best_tas_metrics', self.best_tas_metrics)
++
++        # MULTI: one CE criterion per group (class weights per group; only used when soft_label is None, as in the release)
++        if class_weighting:
++            cws = train_train_dataset.get_class_weights()
++            ce_criteria = [nn.CrossEntropyLoss(ignore_index=-100, weight=torch.from_numpy(w).float().to(device), reduction='none') for w in cws]
++        else:
++            ce_criteria = [nn.CrossEntropyLoss(ignore_index=-100, reduction='none') for _ in self.class_splits]
++
++        bce_criterion = nn.BCELoss(reduction='none')
++        mse_criterion = nn.MSELoss(reduction='none')
++
++        train_train_loader = torch.utils.data.DataLoader(
++            train_train_dataset, batch_size=1, shuffle=True, num_workers=4)
++
++        if result_dir:
++            if not os.path.exists(result_dir):
++                os.makedirs(result_dir)
++            logger = SummaryWriter(result_dir)
++
++        G = len(self.class_splits)
++        for epoch in range(restore_epoch+1, num_epochs):
++            self.model.train()
++            epoch_running_loss = 0
++            blk_loss = np.zeros(G); blk_n = np.zeros(G)        # MULTI: per-block weighted loss and #streams carrying the block
++            for _, data in enumerate(train_train_loader):
++                feature, label, boundary, label_mask, video = data
++                feature, label, boundary = feature.to(device), label.to(device), boundary.to(device)
++                label_mask = label_mask[0]
++
++                loss_dict, per_block = self.model.get_training_loss_multi(feature,
++                    event_gt=self.build_event_gt(label),
++                    event_ids=label,
++                    boundary_gt=boundary,
++                    label_mask=label_mask,
++                    encoder_ce_criteria=ce_criteria,
++                    encoder_mse_criterion=mse_criterion,
++                    decoder_ce_criteria=ce_criteria,
++                    decoder_mse_criterion=mse_criterion,
++                    decoder_boundary_criterion=bce_criterion,
++                    soft_label=soft_label,
++                    args=args
++                )
++
++                total_loss = 0
++                for k,v in loss_dict.items():
++                    total_loss += loss_weights[k] * v
++                for g, terms in per_block.items():
++                    blk_loss[g] += float(sum(loss_weights[k] * v.item() for k, v in terms.items())); blk_n[g] += 1
++
++                if result_dir:
++                    for k,v in loss_dict.items():
++                        logger.add_scalar(f'Train-{k}', loss_weights[k] * v.item() / batch_size, step)
++                    logger.add_scalar('Train-Total', total_loss.item() / batch_size, step)
++
++                total_loss /= batch_size
++                total_loss.backward()
++
++                epoch_running_loss += total_loss.item()
++
++                if step % batch_size == 0:
++                    optimizer.step()
++                    optimizer.zero_grad()
++
++                step += 1
++
++            epoch_running_loss /= len(train_train_dataset)
++            wandb.log({"loss":epoch_running_loss})
++
++            print(f'Epoch {epoch} - Running Loss {epoch_running_loss}')
++            print(f'Epoch {epoch} - per-block loss (mean over streams carrying the block; n/N streams): ' + ' | '.join(
++                f'{n}={blk_loss[g] / max(blk_n[g], 1):.4f} ({int(blk_n[g])}/{len(train_train_dataset)})' for g, n in enumerate(self.group_names)))
++
++            if result_dir:
++                state = {
++                    'model': self.model.state_dict(),
++                    'optimizer': optimizer.state_dict(),
++                    'epoch': epoch,
++                    'step': step,
++                    'best_tas_acc': self.best_tas_acc,
++                    'best_tas_metrics': self.best_tas_metrics,
++                }
++
++            if epoch % log_freq == 0 and self.selection == 'last':
++                # MULTI: fixed-epoch mode (no validation selection): checkpoints only; the final model is used
++                if result_dir:
++                    torch.save(self.model.state_dict(), f'{result_dir}/epoch-{epoch}.model')
++                    torch.save(state, f'{result_dir}/latest.pt')
++
++            elif epoch % log_freq == 0:
++
++                w_path = os.path.join(result_dir, 'log.txt')
++                w = open(w_path, 'a')
++                w_ = 'epoch'+str(epoch)+'\n'
++
++                if result_dir:
++                    torch.save(self.model.state_dict(), f'{result_dir}/epoch-{epoch}.model')
++                    torch.save(state, f'{result_dir}/latest.pt')
++
++                for mode in ['decoder-agg']:
++                    # MULTI: TAS inference of every block; selection on the PRIMARY block only (released tas rule).  The released
++                    # loop's LTA validation passes only feed best_lta/best_combined, never best_tas_model.pth -> not run.
++                    res = self.test(test_test_dataset, mode, device, None, args=args,
++                        result_dir=result_dir, model_path=None, all_params=all_params, obs_p=1.0)
++                    test_result_dict = res[self.group_names[0]]
++                    for gname, r in res.items():
++                        w_ += f"[{gname}] Acc: {r['Acc']:.2f} Edit: {r['Edit']:.2f} F1@10: {r['F1@10']:.2f} F1@25: {r['F1@25']:.2f} F1@50: {r['F1@50']:.2f} (n={r['n']})\n"
++                        print(f"Epoch {epoch} - val [{gname}] Acc {r['Acc']:.2f} Edit {r['Edit']:.2f} F1 {r['F1@10']:.2f}/{r['F1@25']:.2f}/{r['F1@50']:.2f} (n={r['n']})")
++                    wandb.log({"acc": test_result_dict["Acc"], "edit": test_result_dict["Edit"]})
++
++                    tas_f1s = [test_result_dict["F1@10"], test_result_dict["F1@25"], test_result_dict["F1@50"]]
++                    tas_score = (test_result_dict["Acc"] + test_result_dict["Edit"] + sum(tas_f1s)) / (2 + len(tas_f1s))
++                    self._save_best_tas_model(tas_score, result_dir, test_result_dict)
++
++                    w.write(w_)
++                    w.close()
++
++                    if result_dir:
++                        for gname, r in res.items():
++                            for k,v in r.items():
++                                logger.add_scalar(f'Test-{mode}-{gname}-{k}', v, epoch)
++                        np.save(os.path.join(result_dir, f'test_results_{mode}_epoch{epoch}.npy'), res)
++
++                if result_dir:
++                    state.update({'best_tas_acc': self.best_tas_acc, 'best_tas_metrics': self.best_tas_metrics})
++                    torch.save(state, f'{result_dir}/latest.pt')
++
++        if result_dir:
++            logger.close()
++            if self.selection == 'last':
++                torch.save(self.model.state_dict(), f'{result_dir}/last_model.pth')
++                print(f'Final model (epoch {num_epochs - 1}) saved: last_model.pth')
++
++        final_summary = "\n" + "="*60 + "\nBEST MODEL (primary block %s)\n" % self.group_names[0] + "="*60 + "\n"
++        final_summary += f"Best TAS Score: {self.best_tas_acc:.2f}\n"
++        if self.best_tas_metrics:
++            for k in ['Acc', 'Edit', 'F1@10', 'F1@25', 'F1@50']:
++                final_summary += f"  - {k}: {self.best_tas_metrics[k]:.2f}\n"
++        final_summary += "="*60 + "\n"
++        print(final_summary)
++        if result_dir:
++            with open(os.path.join(result_dir, 'log.txt'), 'a') as w:
++                w.write(final_summary)
++
++
++    def test_single_video(self, video_idx, test_dataset, mode, device, model_path=None, args=None, all_params=None, obs_p=1.0):
++        assert(test_dataset.mode == 'test')
++        assert(mode in ['encoder', 'decoder-noagg', 'decoder-agg'])
++        assert(self.postprocess['type'] in ['median', None])   # MULTI: mode/purge post-processing not ported (not used by the configs)
++        assert(obs_p == 1.0)                                    # MULTI: TAS only
++
++        self.model.eval()
++        self.model.to(device)
++
++        if model_path:
++            self.model.load_state_dict(torch.load(model_path))
++
++        seed = video_idx if self.set_sampling_seed else None
++
++        with torch.no_grad():
++            feature, label, _, label_mask, video = test_dataset[video_idx]
++            full_len = test_dataset.data_dict[video]['full_len']   # MULTI: length from the features (labels not needed)
++
++            if mode == 'encoder':
++                output = [self.model.encoder(feature[i].to(device)) for i in range(len(feature))]
++                output = [block_softmax(i, self.class_splits, self.class_types).cpu() for i in output]
++                left_offset = self.sample_rate // 2
++                right_offset = (self.sample_rate - 1) // 2
++
++            if mode == 'decoder-agg':
++                output = [self.model.ddim_sample(feature[i].to(device), seed, args=args) for i in range(len(feature))]
++                left_offset = self.sample_rate // 2
++                right_offset = (self.sample_rate - 1) // 2
++                output = [i.cpu() for i in output]
++
++            if mode == 'decoder-noagg':
++                output = [self.model.ddim_sample(feature[len(feature)//2].to(device), seed)]
++                output = [i.cpu() for i in output]
++                left_offset = self.sample_rate // 2
++                right_offset = 0
++
++            assert(output[0].shape[0] == 1)
++
++            min_len = min([i.shape[2] for i in output])
++            output = [i[:,:,:min_len] for i in output]
++            output = torch.cat(output, 0)
++            output = output.mean(0).numpy()                 # sum(C) x T'
++
++            if self.postprocess['type'] == 'median':
++                smoothed_output = np.zeros_like(output)
++                for c in range(output.shape[0]):
++                    smoothed_output[c] = median_filter(output[c], size=self.postprocess['value'])
++                output = smoothed_output
++
++            # MULTI: per block: renormalise inside the block (released: over all classes), argmax, restore to the label clock.
++            # restore_full_sequence is applied to the frame index so that ids and probabilities share the same nearest mapping.
++            idx = restore_full_sequence(np.arange(output.shape[1], dtype=float), full_len=full_len,
++                left_offset=left_offset, right_offset=right_offset, sample_rate=self.sample_rate).astype(int)
++            out = {}
++            for g, C in enumerate(self.class_splits):
++                blk = output[self.offsets[g]:self.offsets[g + 1]]
++                if self.class_types[g] == 'sigmoid':      # multi-label block: per-type probabilities, no argmax
++                    out[self.group_names[g]] = (None, np.clip(blk[:, idx].T, 0, 1).astype(np.float32))
++                    continue
++                blk = blk / np.clip(blk.sum(0, keepdims=True), 1e-12, None)
++                ids = np.argmax(blk, 0)
++                out[self.group_names[g]] = (ids[idx].astype(np.int64), blk[:, idx].T.astype(np.float32))   # (T,), (T, C)
++            return video, out, label, label_mask
++
++
++    def test(self, test_dataset, mode, device, label_dir=None, result_dir=None, model_path=None, args=None, all_params=None, obs_p=1.0,
++             evaluate=True, save_npz=False):
++        # MULTI: writes prediction_<group>/<video>.txt (released txt format) for every group, prediction/ = primary group;
++        # evaluate=False (test pass) never opens a label file; save_npz writes pred_npz/<video>.npz with ids_<g>, prob_<g>.
++        assert(test_dataset.mode == 'test')
++        self.model.eval()
++        self.model.to(device)
++        if model_path:
++            self.model.load_state_dict(torch.load(model_path))
++
++        dirs = {g: os.path.join(result_dir, 'prediction_' + g) for g in self.group_names}
++        dirs_primary = os.path.join(result_dir, 'prediction')
++        for d in list(dirs.values()) + [dirs_primary] + ([os.path.join(result_dir, 'pred_npz')] if save_npz else []):
++            os.makedirs(d, exist_ok=True)
++        has = {g: [] for g in self.group_names}
++        with torch.no_grad():
++            for video_idx in tqdm(range(len(test_dataset))):
++                video, out, label, label_mask = self.test_single_video(
++                    video_idx, test_dataset, mode, device, None, args, all_params, obs_p=obs_p)
++                for g, gname in enumerate(self.group_names):
++                    if self.class_types[g] == 'sigmoid':
++                        continue
++                    ids = out[gname][0]
++                    txt = '### Frame level recognition: ###\n' + ' '.join(self.event_lists[g][int(i)] for i in ids)
++                    open(os.path.join(dirs[gname], f'{video}.txt'), 'w').write(txt)
++                    if g == 0:
++                        open(os.path.join(dirs_primary, f'{video}.txt'), 'w').write(txt)
++                    if float(label_mask[g]) > 0:
++                        has[gname].append(video)
++                if save_npz:
++                    np.savez_compressed(os.path.join(result_dir, 'pred_npz', f'{video}.npz'),
++                        **{f'ids_{k}': v[0] for k, v in out.items() if v[0] is not None}, **{f'prob_{k}': v[1] for k, v in out.items()})
++
++        result = {}
++        if evaluate:
++            for g, (gname, gdir, _, gtype, _) in enumerate(self.groups):
++                if gtype == 'sigmoid' or not has[gname]:
++                    continue
++                acc, edit, f1s = func_eval(gdir, dirs[gname], has[gname], obs_p=1.0)
++                result[gname] = {'Acc': acc, 'Edit': edit, 'F1@10': f1s[0], 'F1@25': f1s[1], 'F1@50': f1s[2], 'n': len(has[gname])}
++            assert self.group_names[0] in result, 'no validation stream carries the primary group'
++        return result
++
++    def _save_best_tas_model(self, tas_score, result_dir, tas_metrics):
++        if tas_score <= self.best_tas_acc:
++            return
++        self.best_tas_acc = tas_score
++        self.best_tas_metrics = tas_metrics
++        torch.save(self.model.state_dict(), f'{result_dir}/best_tas_model.pth')
++        print(f'New best TAS model saved! Score: {tas_score:.2f} (primary block {self.group_names[0]})')
+diff --git a/src/trainer.py b/src/trainer.py
+--- a/src/trainer.py
++++ b/src/trainer.py
+@@ -62,6 +62,14 @@
+                     optimizer.load_state_dict(saved_state['optimizer'])
+                     restore_epoch = saved_state['epoch']
+                     step = saved_state['step']
++                    self.best_tas_acc = float(saved_state.get('best_tas_acc', self.best_tas_acc))
++                    self.best_lta_moc = float(saved_state.get('best_lta_moc', self.best_lta_moc))
++                    self.best_both_score = float(saved_state.get('best_both_score', self.best_both_score))
++                    self.best_tas_metrics = saved_state.get('best_tas_metrics', self.best_tas_metrics)
++                    self.best_lta_metrics = saved_state.get('best_lta_metrics', self.best_lta_metrics)
++                    self.best_combined_metrics = saved_state.get(
++                        'best_combined_metrics', self.best_combined_metrics
++                    )
+ 
+         if class_weighting:
+             class_weights = train_train_dataset.get_class_weights()
+@@ -141,7 +149,13 @@
+                     'model': self.model.state_dict(),
+                     'optimizer': optimizer.state_dict(),
+                     'epoch': epoch,
+-                    'step': step
++                    'step': step,
++                    'best_tas_acc': self.best_tas_acc,
++                    'best_lta_moc': self.best_lta_moc,
++                    'best_both_score': self.best_both_score,
++                    'best_tas_metrics': self.best_tas_metrics,
++                    'best_lta_metrics': self.best_lta_metrics,
++                    'best_combined_metrics': self.best_combined_metrics,
+                 }
+ 
+             if epoch % log_freq == 0:
+@@ -163,27 +177,26 @@
+                         result_dir=result_dir, model_path=None, all_params=all_params, obs_p=1.0)
+                     w_ = self._log_tas_results(test_result_dict, w_)
+ 
+-                    # LTA inference - obs_p 0.2
+-                    test_result_dict20 = self.test(
+-                        test_test_dataset, mode, device, label_dir, args=args,
+-                        result_dir=result_dir, model_path=None, all_params=all_params, obs_p=0.2)
+-                    w_ = self._log_lta_results(test_result_dict20, w_, obs_p=0.2)
+-
+-                    # LTA inference - obs_p 0.3
+-                    test_result_dict30 = self.test(
+-                        test_test_dataset, mode, device, label_dir, args=args,
+-                        result_dir=result_dir, model_path=None, all_params=all_params, obs_p=0.3)
+-                    w_ = self._log_lta_results(test_result_dict30, w_, obs_p=0.3)
+-
+                     # === Best model saving ===
+                     tas_f1s = [test_result_dict["F1@10"], test_result_dict["F1@25"], test_result_dict["F1@50"]]
+                     tas_score = (test_result_dict["Acc"] + test_result_dict["Edit"] + sum(tas_f1s)) / (2 + len(tas_f1s))
+-                    lta_keys_02 = ["obs0.2_pred0.1", "obs0.2_pred0.2", "obs0.2_pred0.3", "obs0.2_pred0.5"]
+-                    lta_keys_03 = ["obs0.3_pred0.1", "obs0.3_pred0.2", "obs0.3_pred0.3", "obs0.3_pred0.5"]
+-                    lta_f1s_02 = [test_result_dict20.get(k, 0.0) for k in lta_keys_02]
+-                    lta_f1s_03 = [test_result_dict30.get(k, 0.0) for k in lta_keys_03]
+-                    lta_score = (sum(lta_f1s_02) + sum(lta_f1s_03)) / (len(lta_f1s_02) + len(lta_f1s_03))
+-                    self._save_best_models(tas_score, lta_score, result_dir, tas_metrics=test_result_dict, lta_metrics={'obs0.2': test_result_dict20, 'obs0.3': test_result_dict30})
++                    if getattr(args, 'tas_only', False):
++                        self._save_best_tas_model(tas_score, result_dir, test_result_dict)
++                    else:
++                        test_result_dict20 = self.test(
++                            test_test_dataset, mode, device, label_dir, args=args,
++                            result_dir=result_dir, model_path=None, all_params=all_params, obs_p=0.2)
++                        w_ = self._log_lta_results(test_result_dict20, w_, obs_p=0.2)
++                        test_result_dict30 = self.test(
++                            test_test_dataset, mode, device, label_dir, args=args,
++                            result_dir=result_dir, model_path=None, all_params=all_params, obs_p=0.3)
++                        w_ = self._log_lta_results(test_result_dict30, w_, obs_p=0.3)
++                        lta_keys_02 = ["obs0.2_pred0.1", "obs0.2_pred0.2", "obs0.2_pred0.3", "obs0.2_pred0.5"]
++                        lta_keys_03 = ["obs0.3_pred0.1", "obs0.3_pred0.2", "obs0.3_pred0.3", "obs0.3_pred0.5"]
++                        lta_f1s_02 = [test_result_dict20.get(k, 0.0) for k in lta_keys_02]
++                        lta_f1s_03 = [test_result_dict30.get(k, 0.0) for k in lta_keys_03]
++                        lta_score = (sum(lta_f1s_02) + sum(lta_f1s_03)) / (len(lta_f1s_02) + len(lta_f1s_03))
++                        self._save_best_models(tas_score, lta_score, result_dir, tas_metrics=test_result_dict, lta_metrics={'obs0.2': test_result_dict20, 'obs0.3': test_result_dict30})
+                     # =====================
+ 
+                     w.write(w_)
+@@ -212,6 +225,17 @@
+                         for k,v in train_result_dict.items():
+                             print(f'Epoch {epoch} - {mode}-Train-{k} {v}')
+ 
++                if result_dir:
++                    state.update({
++                        'best_tas_acc': self.best_tas_acc,
++                        'best_lta_moc': self.best_lta_moc,
++                        'best_both_score': self.best_both_score,
++                        'best_tas_metrics': self.best_tas_metrics,
++                        'best_lta_metrics': self.best_lta_metrics,
++                        'best_combined_metrics': self.best_combined_metrics,
++                    })
++                    torch.save(state, f'{result_dir}/latest.pt')
++
+         if result_dir:
+             logger.close()
+ 
+@@ -391,7 +415,7 @@
+         if model_path:
+             self.model.load_state_dict(torch.load(model_path))
+ 
+-        mapping_file = os.path.join('datasets', all_params['dataset_name'], 'mapping.txt')
++        mapping_file = os.path.join(all_params['root_data_dir'], all_params['dataset_name'], 'mapping.txt')
+         actions_dict = read_mapping_dict(mapping_file)
+         actions_dict_inv = {v: k for k, v in actions_dict.items()}
+ 
+@@ -406,7 +430,7 @@
+             result_dict = {}
+             for video_idx in tqdm(range(len(test_dataset))):
+                 video, pred, label = self.test_single_video(
+-                    video_idx, test_dataset, mode, device, model_path, args, all_params, obs_p=obs_p)
++                    video_idx, test_dataset, mode, device, None, args, all_params, obs_p=obs_p)
+ 
+                 pred_ant = pred
+                 pred = [self.event_list[int(i)] for i in pred]
+@@ -539,7 +563,7 @@
+             print(f'New best LTA model saved! Score: {lta_moc:.2f}')
+             if lta_metrics:
+                 print(f'  LTA Metrics - obs0.2: {lta_metrics["obs0.2"]["obs0.2_pred0.1"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.2"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.3"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.5"]:.2f}, obs0.3: {lta_metrics["obs0.3"]["obs0.3_pred0.1"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.2"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.3"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.5"]:.2f}')
+-        
++
+         # Check and save best combined model
+         if combined_score > self.best_both_score:
+             self.best_both_score = combined_score
+@@ -548,4 +572,12 @@
+             print(f'New best combined model saved! Score: {combined_score:.2f} (TAS: {tas_acc:.2f}, LTA: {lta_moc:.2f})')
+             if tas_metrics and lta_metrics:
+                 print(f'  TAS Metrics - Acc: {tas_metrics["Acc"]:.2f}, Edit: {tas_metrics["Edit"]:.2f}, F1@10: {tas_metrics["F1@10"]:.2f}, F1@25: {tas_metrics["F1@25"]:.2f}, F1@50: {tas_metrics["F1@50"]:.2f}')
+-                print(f'  LTA Metrics - obs0.2: {lta_metrics["obs0.2"]["obs0.2_pred0.1"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.2"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.3"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.5"]:.2f}, obs0.3: {lta_metrics["obs0.3"]["obs0.3_pred0.1"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.2"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.3"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.5"]:.2f}')
+\ No newline at end of file
++                print(f'  LTA Metrics - obs0.2: {lta_metrics["obs0.2"]["obs0.2_pred0.1"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.2"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.3"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.5"]:.2f}, obs0.3: {lta_metrics["obs0.3"]["obs0.3_pred0.1"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.2"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.3"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.5"]:.2f}')
++
++    def _save_best_tas_model(self, tas_score, result_dir, tas_metrics):
++        if tas_score <= self.best_tas_acc:
++            return
++        self.best_tas_acc = tas_score
++        self.best_tas_metrics = tas_metrics
++        torch.save(self.model.state_dict(), f'{result_dir}/best_tas_model.pth')
++        print(f'New validation-selected TAS model saved! Score: {tas_score:.2f}')

@@ -1,0 +1,21 @@
+{
+ "name": "mstcn_vjepa_impact_S2",
+ "method": "MS-TCN++",
+ "results": [
+  "IMPACT state and steps",
+  "IMPACT hands"
+ ],
+ "dataset": "impact",
+ "split": "S2",
+ "input": "V-JEPA",
+ "bench": "IMPACT S2: prepare.py impact (configuration label), features = V-JEPA",
+ "runner": "run_mstcn.py",
+ "stages": [
+  "state-train",
+  "state-select",
+  "state-predict"
+ ],
+ "selection": "IMPACT S2 has no validation split: its own checkpoint at the S1 epoch",
+ "epochs": 800,
+ "test_epoch": 250
+}

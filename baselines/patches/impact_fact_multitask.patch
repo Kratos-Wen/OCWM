@@ -1,0 +1,952 @@
+# Upstream : https://github.com/Kratos-Wen/IMPACT
+# Commit   : 4fed5faa5f05f7aece55712e458defa1f372b248
+# Applies to: third_party/fact (FACT of the benchmark)
+# Change   : Multi-task FACT (dataset 'impact_multi'): one auxiliary frame head per label family on the frame branch, masked per-stream losses;
+# every other dataset behaves as released. Single-task FACT runs the released code unchanged.
+# Apply    : git apply <this file>   (from the root of a clean checkout of the commit; see apply_patches.py)
+diff --git a/third_party/fact/src/configs/default.py b/third_party/fact/src/configs/default.py
+--- a/third_party/fact/src/configs/default.py
++++ b/third_party/fact/src/configs/default.py
+@@ -133,5 +133,14 @@
+ TM.m = 5
+ TM.inplace = True
+ 
++#########################
++# [MULTI] multi-head variant (dataset == "impact_multi"); group 0 = primary (drives tokens/matching/selection)
++_C.MULTI = MULTI = CN()
++MULTI.groups = [] # groundTruth_<group> directory suffixes
++MULTI.maps = []   # mapping file (relative to impact_root) of each group
++MULTI.types = []  # 'cls' (softmax, one class name per frame, .txt) or 'ml' (sigmoid multi-label, .npy + mask_<g>/)
++MULTI.aux_w = 1.0 # weight of each aux group's loss term
++MULTI.select = "best" # "best": released best-val-primary-F1@50 selection; "last": no val evaluation, final model tested
++
+ def get_cfg_defaults():
+     return _C.clone()
+diff --git a/third_party/fact/src/models/blocks_MultiHead.py b/third_party/fact/src/models/blocks_MultiHead.py
+new file mode 100644
+--- /dev/null
++++ b/third_party/fact/src/models/blocks_MultiHead.py
+@@ -0,0 +1,589 @@
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++from . import basic as basic
++from ..utils import utils
++from ..configs.utils import update_from
++from . import loss
++from .loss import MatchCriterion
++from .basic import torch_class_label_to_segment_label, time_mask
++
++class FACT(nn.Module):
++    """
++    [MULTI] K-group variant of FACT. group_sizes = [n_primary, n_aux1, ...], group_types = 'cls' (softmax, CE+smoothing)
++    or 'ml' (sigmoid multi-label, masked BCE). The final 1x1 conv of every frame branch emits ONE logit vector
++    [released hid_dim channels (free | primary logits) | aux_1 | ... | aux_{K-1}]: its width is raised by exactly the
++    number of aux logit channels, so the frame feature passed between blocks is the released one (hid_dim wide, last
++    n_primary channels = primary probs). Action tokens, matching, transcript, segments, fusion and selection use the
++    PRIMARY group only, as the released single-label model. Aux logits are per-frame heads on the shared frame-branch
++    features, masked per stream when the family is absent. Streams without primary labels train only the aux heads.
++    """
++
++    def __init__(self, cfg, in_dim, group_sizes, group_names=None, group_types=None):
++        super().__init__()
++        self.cfg = cfg
++        self.group_sizes = [int(n) for n in group_sizes]                       # [MULTI]
++        K = len(self.group_sizes)
++        self.group_names = list(group_names) if group_names is not None else [str(i) for i in range(K)]
++        self.group_types = list(group_types) if group_types is not None else ['cls'] * K
++        assert self.group_types[0] == 'cls'
++        assert not cfg.FACT.trans, "[MULTI] transcript-given mode not supported"
++        # column of each group in the label container: cls -> column of label.cls, ml -> slice of label.ml / column of label.ml_mask
++        self.group_col, nc, nm, off = [], 0, 0, 0
++        for n, t in zip(self.group_sizes, self.group_types):
++            if t == 'cls':
++                self.group_col.append(nc); nc += 1
++            else:
++                self.group_col.append((nm, off, off + n)); nm += 1; off += n
++        self.save_group_outputs = False                                          # [MULTI] set True for the test pass
++        n_classes = self.group_sizes[0]                                          # [MULTI] primary group
++        self.num_classes = n_classes
++
++        base_cfg = cfg.Bi
++        self.frame_pe = basic.PositionalEncoding(base_cfg.hid_dim, max_len=10000, empty=(not cfg.FACT.fpos) )
++        self.channel_masking_dropout = nn.Dropout2d(p=cfg.FACT.cmr)
++
++        if not cfg.FACT.trans : # when video transcript is not available at training and inference
++            self.action_query = nn.Parameter(torch.randn([cfg.FACT.ntoken, 1, base_cfg.a_dim]))
++        else: # when video transcript is available
++            self.action_pe = basic.PositionalEncoding(base_cfg.a_dim, max_len=1000)
++            self.action_embed = nn.Embedding(n_classes, base_cfg.a_dim)
++
++        # block configuration
++        block_list = []
++        for i, t in enumerate(cfg.FACT.block):
++            if t == 'i':
++                block = InputBlock(cfg, in_dim, self.group_sizes)
++            elif t == 'u':
++                update_from(cfg.Bu, base_cfg, inplace=True)
++                base_cfg = cfg.Bu
++                block = UpdateBlock(cfg, self.group_sizes)
++            elif t == 'U':
++                update_from(cfg.BU, base_cfg, inplace=True)
++                base_cfg = cfg.BU
++                block = UpdateBlockTDU(cfg, self.group_sizes)
++
++            block_list.append(block)
++
++        self.block_list = nn.ModuleList(block_list)
++
++        self.mcriterion = None
++        self.is_atr_task = str(cfg.impact_task if 'impact_task' in cfg else '').upper().startswith('ATR_')
++
++    def _forward_one_video(self, seq, transcript=None):
++        # prepare frame feature
++        frame_feature = seq
++        frame_pe = self.frame_pe(seq)
++        if self.cfg.FACT.cmr:
++            frame_feature = frame_feature.permute([1, 2, 0])
++            frame_feature = self.channel_masking_dropout(frame_feature)
++            frame_feature = frame_feature.permute([2, 0, 1])
++
++        if self.cfg.TM.use and self.training:
++            frame_feature = time_mask(frame_feature, 
++                        self.cfg.TM.t, self.cfg.TM.m, self.cfg.TM.p, 
++                        replace_with_zero=True)
++
++        # prepare action feature
++        if not self.cfg.FACT.trans:
++            action_pe = self.action_query # M, B(=1), H
++            action_feature = torch.zeros_like(action_pe)
++        else:
++            action_pe = self.action_pe(transcript)
++            action_feature = self.action_embed(transcript).unsqueeze(1)
++
++            action_feature = action_feature + action_pe
++            action_pe = torch.zeros_like(action_pe)
++
++        # forward
++        # frame_feature: T, B(=1), H
++        # action_feature: M, B(=1), H
++        block_output = []
++        for i, block in enumerate(self.block_list):
++            frame_feature, action_feature = block(frame_feature, action_feature, frame_pe, action_pe)
++            block_output.append([frame_feature, action_feature])
++        return block_output
++
++    def _aux_loss_one_block(self, block, label):
++        """[MULTI] aux terms of one block on its aux logit slices; absent family -> no term.
++        cls: per-frame CE (ignore -100) + Loss.sw * released smoothing; ml: BCE on valid frames (released ATR loss form)."""
++        terms = {}
++        off = 0
++        for g in range(1, len(self.group_sizes)):
++            n = self.group_sizes[g]
++            logit = block.frame_aux_logit[:, 0, off:off + n]  # T, n
++            off += n
++            if self.group_types[g] == 'cls':
++                y = label.cls[:, self.group_col[g]]
++                if bool((y >= 0).any()):
++                    ce = F.cross_entropy(logit, y, ignore_index=-100)
++                    sm = loss.smooth_loss(logit.unsqueeze(0))
++                    terms[self.group_names[g]] = ce + self.cfg.Loss.sw * sm
++            else:
++                j, a, b = self.group_col[g]
++                m = label.ml_mask[:, j]
++                if bool((m > 0).any()):
++                    bce = F.binary_cross_entropy_with_logits(logit, label.ml[:, a:b], reduction='none')
++                    terms[self.group_names[g]] = (bce * m.unsqueeze(-1)).sum() / torch.clamp(m.sum() * n, min=1.0)
++        return terms
++
++    def _loss_one_video(self, label):
++        # [MULTI] label: MultiLabel (cls column 0 = primary; -100 = masked). Primary absent -> every primary-label
++        # term (frame/seg CE, token CE, f2a/a2f, primary smoothing, matching) is skipped for this stream.
++        primary = label.cls[:, 0]
++        has_primary = bool((primary >= 0).any())
++        if has_primary:
++            assert bool((primary >= 0).all()), "partially labelled primary stream"
++            mcriterion: MatchCriterion = self.mcriterion
++            mcriterion.set_label(primary)
++
++            block : Block = self.block_list[-1]
++            cprob = basic.logit2prob(block.action_clogit, dim=-1)
++            match = mcriterion.match(cprob, block.a2f_attn)
++
++        ######## per block loss
++        loss_list = []
++        primary_list, aux_log = [], {n: [] for n in self.group_names[1:]}
++        for block in self.block_list:
++            loss = block.compute_loss(mcriterion, match) if has_primary else 0.0
++            primary_list.append(loss)
++            aux = self._aux_loss_one_block(block, label)                   # [MULTI]
++            for k, v in aux.items():
++                aux_log[k].append(v)
++            if len(aux) > 0:
++                loss = loss + self.cfg.MULTI.aux_w * sum(aux.values())
++            loss_list.append(loss)
++
++        self.loss_list = loss_list
++        final_loss = sum(loss_list) / len(loss_list)
++        if not torch.is_tensor(final_loss) or not final_loss.requires_grad:   # nothing labelled: zero, graph-connected
++            final_loss = 0.0 * self.block_list[-1].frame_clogit.sum()
++        self.loss_log = {'primary': (sum(primary_list) / len(primary_list)).item() if has_primary else float('nan')}
++        for k, v in aux_log.items():
++            self.loss_log['aux_' + k] = (sum(v) / len(v)).item() if len(v) else float('nan')
++        return final_loss
++
++    def _loss_one_video_atr(self, label_info):
++        target = label_info["target"].float()
++        valid_mask = label_info["mask"].float().unsqueeze(-1)
++        denom = torch.clamp(valid_mask.sum() * self.num_classes, min=1.0)
++
++        loss_list = []
++        for block in self.block_list:
++            frame_logits = block.frame_clogit.squeeze(1)
++            frame_loss = F.binary_cross_entropy_with_logits(
++                frame_logits,
++                target,
++                reduction='none',
++            )
++            frame_loss = (frame_loss * valid_mask).sum() / denom
++            loss_list.append(frame_loss)
++
++        self.loss_list = loss_list
++        return sum(loss_list) / len(loss_list)
++
++    def forward(self, seq_list, label_list, compute_loss=False):
++
++        save_list = []
++        final_loss = []
++
++        for i, (seq, label) in enumerate(zip(seq_list, label_list)):
++            seq = seq.unsqueeze(1)
++            if self.is_atr_task:
++                self._forward_one_video(seq, None)
++                prob = self.block_list[-1].eval_atr()
++                save_data = {'prob': utils.to_numpy(prob)}
++                save_list.append(save_data)
++
++                if compute_loss:
++                    loss = self._loss_one_video_atr(label)
++                    final_loss.append(loss)
++                    save_data['loss'] = {'loss': loss.item()}
++            else:
++                trans = torch_class_label_to_segment_label(label.cls[:, 0])[0]   # [MULTI] primary column (unused: trans=False)
++                self._forward_one_video(seq, trans)
++
++                pred = self.block_list[-1].eval(trans)
++                save_data = {'pred': utils.to_numpy(pred)}
++                save_list.append(save_data)
++                if self.save_group_outputs:                                       # [MULTI]
++                    save_data['group_out'] = self._group_outputs()
++
++                if compute_loss:
++                    loss = self._loss_one_video(label)
++                    final_loss.append(loss)
++                    save_data['loss'] = { 'loss': loss.item() }
++                    save_data['loss'].update(self.loss_log)                      # [MULTI]
++
++
++        if compute_loss:
++            final_loss = sum(final_loss) / len(final_loss)
++            return final_loss, save_list
++        else:
++            return save_list
++
++    def _group_outputs(self):
++        """[MULTI] last block. Primary: released fused token/frame probability (argmax == 'pred'), ids = argmax.
++        cls aux: frame softmax + argmax ids. ml aux: frame sigmoid (T, n), no ids."""
++        last = self.block_list[-1]
++        out = {}
++        pprob = last._eval_prob(last.action_clogit, last.a2f_attn, last.frame_clogit, self.cfg.FACT.mwt)
++        out[self.group_names[0]] = {'ids': utils.to_numpy(pprob.argmax(1)), 'prob': utils.to_numpy(pprob).astype('float32')}
++        off = 0
++        for g in range(1, len(self.group_sizes)):
++            n = self.group_sizes[g]
++            logit = last.frame_aux_logit[:, 0, off:off + n]
++            off += n
++            if self.group_types[g] == 'cls':
++                p = torch.softmax(logit, dim=-1)
++                out[self.group_names[g]] = {'ids': utils.to_numpy(p.argmax(1)), 'prob': utils.to_numpy(p).astype('float32')}
++            else:
++                out[self.group_names[g]] = {'prob': utils.to_numpy(torch.sigmoid(logit)).astype('float32')}
++        return out
++
++    def save_model(self, fname):
++        torch.save(self.state_dict(), fname)
++
++####################################################################
++# Blocks
++
++class Block(nn.Module):
++    """
++    Base Block class for common functions
++    """
++
++    def __init__(self):
++        super().__init__()
++
++    def __str__(self):
++        lines = f"{type(self).__name__}(\n  f:{self.frame_branch},\n  a:{self.action_branch},\n  a2f:{self.a2f_layer if hasattr(self, 'a2f_layer') else None},\n  f2a:{self.f2a_layer if hasattr(self, 'f2a_layer') else None}\n)"
++        return lines
++
++    def __repr__(self):
++        return str(self)
++
++    def process_feature(self, feature, nclass):
++        # use the last several dimension as logit of action classes
++        clogit = feature[:, :, -nclass:] # class logit
++        feature = feature[:, :, :-nclass] # feature without clogit
++        cprob = basic.logit2prob(clogit, dim=-1)  # apply softmax
++        feature = torch.cat([feature, cprob], dim=-1)
++
++        return feature, clogit
++
++    def _set_groups(self, group_sizes):
++        # [MULTI] nclass = primary group size; naux = number of aux logit channels added to the frame-branch output
++        self.gsizes = [int(n) for n in group_sizes]
++        self.nclass = self.gsizes[0]
++        self.naux = sum(self.gsizes[1:])
++
++    def process_frame_feature(self, feature):
++        # [MULTI] split the aux logits (last naux channels) off the frame-branch output; the remaining hid_dim
++        # channels are processed exactly as released (last nclass = primary logits -> softmax probs).
++        if self.naux > 0:
++            aux_logit = feature[:, :, -self.naux:]
++            feature = feature[:, :, :-self.naux]
++        else:
++            aux_logit = feature[:, :, :0]
++        feature, clogit = self.process_feature(feature, self.nclass)
++        return feature, clogit, aux_logit
++
++    def create_fbranch(self, cfg, in_dim=None, f_inmap=False):
++        if in_dim is None:
++            in_dim = cfg.f_dim
++        out_dim = cfg.hid_dim + self.naux  # [MULTI] output width raised by exactly the aux logit channels
++
++        if cfg.f == 'm': # use MSTCN
++            frame_branch = basic.MSTCN(in_dim, cfg.f_dim, out_dim, cfg.f_layers, 
++                                dropout=cfg.dropout, ln=cfg.f_ln, ngroup=cfg.f_ngp, in_map=f_inmap)
++        elif cfg.f == 'm2': # use MSTCN++
++            frame_branch = basic.MSTCN2(in_dim, cfg.f_dim, out_dim, cfg.f_layers, 
++                                dropout=cfg.dropout, ln=cfg.f_ln, ngroup=cfg.f_ngp, in_map=f_inmap)
++
++        return frame_branch
++
++    def create_abranch(self, cfg):
++        if cfg.a == 'sa': # self-attention layers, for update blocks
++            l = basic.SALayer(cfg.a_dim, cfg.a_nhead, dim_feedforward=cfg.a_ffdim, dropout=cfg.dropout, attn_dropout=cfg.dropout)
++            action_branch = basic.SADecoder(cfg.a_dim, cfg.a_dim, cfg.hid_dim, l, cfg.a_layers, in_map=False)
++        elif cfg.a == 'sca': # self+cross-attention layers, for input blocks when video transcripts are not available
++            layer = basic.SCALayer(cfg.a_dim, cfg.hid_dim, cfg.a_nhead, cfg.a_ffdim, dropout=cfg.dropout, attn_dropout=cfg.dropout)
++            norm = torch.nn.LayerNorm(cfg.a_dim)
++            action_branch = basic.SCADecoder(cfg.a_dim, cfg.a_dim, cfg.hid_dim, layer, cfg.a_layers, norm=norm, in_map=False)
++        elif cfg.a in ['gru', 'gru_om']: # GRU, for input blocks when video transcripts are available
++            assert self.cfg.FACT.trans
++            out_map = (cfg.a == 'gru_om')
++            action_branch = basic.ActionUpdate_GRU(cfg.a_dim, cfg.a_dim, cfg.hid_dim, cfg.a_layers, dropout=cfg.dropout, out_map=out_map)
++        else:
++            raise ValueError(cfg.a)
++
++        return action_branch
++
++    def create_cross_attention(self, cfg, outdim, kq_pos=True):
++        # one layer of cross-attention for cross-branch communication
++        layer = basic.X2Y_map(cfg.hid_dim, cfg.hid_dim, outdim, 
++            head_dim=cfg.hid_dim,
++            dropout=cfg.dropout, kq_pos=kq_pos)
++        
++        return layer
++
++    @staticmethod
++    def _eval(action_clogit, a2f_attn, frame_clogit, weight):
++        # [MULTI] same computation as released, factored through _eval_prob so the fused probability can be saved
++        return Block._eval_prob(action_clogit, a2f_attn, frame_clogit, weight).argmax(1)
++
++    @staticmethod
++    def _eval_prob(action_clogit, a2f_attn, frame_clogit, weight):
++        fbranch_prob = torch.softmax(frame_clogit.squeeze(1), dim=-1)
++
++        action_clogit = action_clogit.squeeze(1)
++        a2f_attn = a2f_attn.squeeze(0)
++        qtk_cpred = action_clogit.argmax(1) 
++        null_cid = action_clogit.shape[-1] - 1
++        action_loc = torch.where(qtk_cpred!=null_cid)[0]
++
++        if len(action_loc) == 0:
++            return fbranch_prob
++
++        qtk_prob = torch.softmax(action_clogit[:, :-1], dim=1) # remove logit of null classes
++        action_pred = a2f_attn[:, action_loc].argmax(-1)
++        action_pred = action_loc[action_pred]
++        abranch_prob = qtk_prob[action_pred]
++
++        prob = (1-weight) * abranch_prob + weight * fbranch_prob
++        return prob
++
++    @staticmethod
++    def _eval_w_transcript(transcript, a2f_attn, frame_clogit, weight):
++        fbranch_prob = torch.softmax(frame_clogit.squeeze(1), dim=-1)
++        fbranch_prob = fbranch_prob[:, transcript] 
++
++        N = len(transcript)
++        a2f_attn = a2f_attn[0, :, :N] # 1, f, a -> f, s'
++        abranch_prob = torch.softmax(a2f_attn, dim=-1) # f, s'
++
++        prob = (1-weight) * abranch_prob + weight * fbranch_prob
++        pred = prob.argmax(1) # f
++        pred = transcript[pred]
++        return pred
++
++    def eval(self, transcript=None):
++        if not self.cfg.FACT.trans:
++            return self._eval(self.action_clogit, self.a2f_attn, self.frame_clogit, self.cfg.FACT.mwt)
++        else:
++            return self._eval_w_transcript(transcript, self.a2f_attn, self.frame_clogit, self.cfg.FACT.mwt)
++
++    def eval_atr(self):
++        return torch.sigmoid(self.frame_clogit.squeeze(1))
++
++
++class InputBlock(Block):
++    def __init__(self, cfg, in_dim, nclass):
++        super().__init__()
++        self.cfg = cfg
++        self._set_groups(nclass)  # [MULTI] nclass = list of group sizes
++
++        cfg = cfg.Bi
++
++        self.frame_branch = self.create_fbranch(cfg, in_dim, f_inmap=True)
++        self.action_branch = self.create_abranch(cfg)
++
++    def forward(self, frame_feature, action_feature, frame_pos, action_pos, action_clogit=None):
++        # frame branch
++        frame_feature = self.frame_branch(frame_feature)
++        frame_feature, frame_clogit, self.frame_aux_logit = self.process_frame_feature(frame_feature)  # [MULTI]
++
++        # action branch
++        action_feature = self.action_branch(action_feature, frame_feature, pos=frame_pos, query_pos=action_pos)
++        action_feature, action_clogit = self.process_feature(action_feature, self.nclass+1)
++        
++        # save features for loss and evaluation
++        self.frame_clogit = frame_clogit 
++        self.action_clogit = action_clogit
++
++        return frame_feature, action_feature
++
++    def compute_loss(self, criterion: loss.MatchCriterion, match=None):
++        frame_loss = criterion.frame_loss(self.frame_clogit.squeeze(1))
++        atk_loss = criterion.action_token_loss(match, self.action_clogit)
++
++        frame_clogit = torch.transpose(self.frame_clogit, 0, 1) 
++        smooth_loss = loss.smooth_loss(frame_clogit)
++
++        return frame_loss + atk_loss + self.cfg.Loss.sw * smooth_loss
++
++class UpdateBlock(Block):
++
++    def __init__(self, cfg, nclass):
++        super().__init__()
++        self.cfg = cfg
++        self._set_groups(nclass)  # [MULTI] nclass = list of group sizes
++
++        cfg = cfg.Bu
++
++        # fbranch
++        self.frame_branch = self.create_fbranch(cfg)
++
++        # f2a: query is action
++        self.f2a_layer = self.create_cross_attention(cfg, cfg.a_dim)
++
++        # abranch
++        self.action_branch = self.create_abranch(cfg)
++
++        # a2f: query is frame
++        self.a2f_layer = self.create_cross_attention(cfg, cfg.f_dim)
++
++    def forward(self, frame_feature, action_feature, frame_pos, action_pos):
++        # a->f
++        action_feature = self.f2a_layer(frame_feature, action_feature, X_pos=frame_pos, Y_pos=action_pos)
++
++        # a branch
++        action_feature = self.action_branch(action_feature, action_pos)
++        action_feature, action_clogit = self.process_feature(action_feature, self.nclass+1)
++
++        # f->a
++        frame_feature = self.a2f_layer(action_feature, frame_feature, X_pos=action_pos, Y_pos=frame_pos)
++
++        # f branch
++        frame_feature = self.frame_branch(frame_feature)
++        frame_feature, frame_clogit, self.frame_aux_logit = self.process_frame_feature(frame_feature)  # [MULTI]
++
++        # save features for loss and evaluation
++        self.frame_clogit = frame_clogit 
++        self.action_clogit = action_clogit 
++        self.f2a_attn = self.f2a_layer.attn[0]
++        self.a2f_attn = self.a2f_layer.attn[0]
++        self.f2a_attn_logit = self.f2a_layer.attn_logit[0].unsqueeze(0)
++        self.a2f_attn_logit = self.a2f_layer.attn_logit[0].unsqueeze(0)
++        return frame_feature, action_feature
++
++    def compute_loss(self, criterion: loss.MatchCriterion, match=None):
++        frame_loss = criterion.frame_loss(self.frame_clogit.squeeze(1)) 
++        atk_loss = criterion.action_token_loss(match, self.action_clogit)
++        f2a_loss = criterion.cross_attn_loss(match, torch.transpose(self.f2a_attn_logit, 1, 2), dim=1)
++        a2f_loss = criterion.cross_attn_loss(match, self.a2f_attn_logit, dim=2)
++
++        # temporal smoothing loss
++        al = loss.smooth_loss( self.a2f_attn_logit )
++        fl = loss.smooth_loss( torch.transpose(self.f2a_attn_logit, 1, 2) )
++        frame_clogit = torch.transpose(self.frame_clogit, 0, 1) # f, 1, c -> 1, f, c
++        l = loss.smooth_loss( frame_clogit )
++        smooth_loss = al + fl + l
++
++        return atk_loss + f2a_loss + a2f_loss + frame_loss + self.cfg.Loss.sw * smooth_loss
++
++
++class UpdateBlockTDU(Block):
++    """
++    Update Block with Temporal Downsampling and Upsampling
++    """
++
++    def __init__(self, cfg, nclass):
++        super().__init__()
++        self.cfg = cfg
++        self._set_groups(nclass)  # [MULTI] nclass = list of group sizes
++
++        cfg = cfg.BU
++
++        # fbranch
++        self.frame_branch = self.create_fbranch(cfg)
++
++        # layers for temporal downsample and upsample
++        self.seg_update = nn.GRU(cfg.hid_dim, cfg.hid_dim//2, cfg.s_layers, bidirectional=True)
++        self.seg_combine = nn.Linear(cfg.hid_dim, cfg.hid_dim)
++
++        # f2a: query is action
++        self.f2a_layer = self.create_cross_attention(cfg, cfg.a_dim)
++
++        # abranch
++        self.action_branch = self.create_abranch(cfg)
++
++        # a2f: query is frame
++        self.a2f_layer = self.create_cross_attention(cfg, cfg.f_dim)
++
++        # layers for temporal downsample and upsample
++        self.sf_merge = nn.Sequential(nn.Linear((cfg.hid_dim+cfg.f_dim), cfg.f_dim), nn.ReLU())
++
++
++    def temporal_downsample(self, frame_feature):
++
++        # get action segments based on predictions
++        cprob = frame_feature[:, :, -self.nclass:]
++        _, pred = cprob[:, 0].max(dim=-1)
++        pred = utils.to_numpy(pred)
++        segs = utils.parse_label(pred)
++
++        tdu = basic.TemporalDownsampleUpsample(segs)
++        tdu.to(cprob.device)
++
++        # downsample frames to segments
++        seg_feature = tdu.feature_frame2seg(frame_feature)
++
++        # refine segment features
++        seg_feature, hidden = self.seg_update(seg_feature)
++        seg_feature = torch.relu(seg_feature)
++        seg_feature = self.seg_combine(seg_feature) # combine forward and backward features
++        seg_feature, seg_clogit = self.process_feature(seg_feature, self.nclass)
++
++        return tdu, seg_feature, seg_clogit
++
++    def temporal_upsample(self, tdu, seg_feature, frame_feature):
++
++        # upsample segments to frames
++        s2f = tdu.feature_seg2frame(seg_feature)
++        
++        # merge with original framewise features to keep low-level details
++        frame_feature = self.sf_merge(torch.cat([s2f, frame_feature], dim=-1))
++
++        return frame_feature
++
++    def forward(self, frame_feature, action_feature, frame_pos, action_pos):
++        # downsample frame features to segment features
++        tdu, seg_feature, seg_clogit = self.temporal_downsample(frame_feature) # seg_feature: S, 1, H
++
++        # f->a
++        seg_center = torch.LongTensor([ int( (s.start+s.end)/2 ) for s in tdu.segs ]).to(seg_feature.device)
++        seg_pos = frame_pos[seg_center]
++        action_feature = self.f2a_layer(seg_feature, action_feature, X_pos=seg_pos, Y_pos=action_pos)
++
++        # a branch
++        action_feature = self.action_branch(action_feature, action_pos)
++        action_feature, action_clogit = self.process_feature(action_feature, self.nclass+1)
++
++        # a->f
++        seg_feature = self.a2f_layer(action_feature, seg_feature, X_pos=action_pos, Y_pos=seg_pos)
++
++        # upsample segment features to frame features
++        frame_feature = self.temporal_upsample(tdu, seg_feature, frame_feature)
++
++        # f branch
++        frame_feature = self.frame_branch(frame_feature)
++        frame_feature, frame_clogit, self.frame_aux_logit = self.process_frame_feature(frame_feature)  # [MULTI]
++
++        # save features for loss and evaluation       
++        self.frame_clogit = frame_clogit 
++        self.seg_clogit = seg_clogit
++        self.tdu = tdu
++        self.action_clogit = action_clogit 
++
++        self.f2a_attn_logit = self.f2a_layer.attn_logit[0].unsqueeze(0)
++        self.f2a_attn = tdu.attn_seg2frame(self.f2a_layer.attn[0].transpose(2, 1)).transpose(2, 1)
++        self.a2f_attn_logit = self.a2f_layer.attn_logit[0].unsqueeze(0) 
++        self.a2f_attn = tdu.attn_seg2frame(self.a2f_layer.attn[0])
++
++        return frame_feature, action_feature
++
++    def compute_loss(self, criterion: MatchCriterion, match=None):
++        frame_loss = criterion.frame_loss(self.frame_clogit.squeeze(1))
++        seg_loss = criterion.frame_loss_tdu(self.seg_clogit, self.tdu)
++        atk_loss = criterion.action_token_loss(match, self.action_clogit)
++        f2a_loss = criterion.cross_attn_loss_tdu(match, torch.transpose(self.f2a_attn_logit, 1, 2), self.tdu, dim=1)
++        a2f_loss = criterion.cross_attn_loss_tdu(match, self.a2f_attn_logit, self.tdu, dim=2)
++
++        frame_clogit = torch.transpose(self.frame_clogit, 0, 1) 
++        smooth_loss = loss.smooth_loss( frame_clogit )
++
++        return (frame_loss + seg_loss)/ 2 + atk_loss + f2a_loss + a2f_loss + self.cfg.Loss.sw * smooth_loss
++
++
++
+diff --git a/third_party/fact/src/train.py b/third_party/fact/src/train.py
+--- a/third_party/fact/src/train.py
++++ b/third_party/fact/src/train.py
+@@ -17,6 +17,25 @@
+ from .models.loss import MatchCriterion
+ 
+ 
++def is_multi(cfg):  # [MULTI]
++    return str(cfg.dataset).lower() == "impact_multi"
++
++def save_group_outputs(vnames, video_saves, savedir, dataset):
++    """[MULTI] write <savedir>/groups/<stream>.npz with <group>_ids (T,) int64 (cls groups) and <group>_prob (T, C_group) float32"""
++    gdir = os.path.join(savedir, 'groups')
++    os.makedirs(gdir, exist_ok=True)
++    with open(os.path.join(gdir, 'groups.json'), 'w') as f:
++        json.dump({'groups': dataset.group_names, 'types': dataset.group_types, 'sizes': dataset.group_sizes,
++                   'index2label': [{int(k): v for k, v in m.items()} for m in dataset.group_index2label]}, f, indent=1)
++    for vname, sd in zip(vnames, video_saves):
++        out = sd.pop('group_out')
++        arrs = {}
++        for g, o in out.items():
++            if 'ids' in o:
++                arrs[f'{g}_ids'] = np.asarray(o['ids']).astype(np.int64)
++            arrs[f'{g}_prob'] = o['prob']
++        np.savez_compressed(os.path.join(gdir, vname + '.npz'), **arrs)
++
+ def is_atr_task(cfg):
+     return str(cfg.impact_task if "impact_task" in cfg else "").upper().startswith("ATR_")
+ 
+@@ -64,15 +83,24 @@
+         index2label=loader.dataset.index2label,
+     )
+     net.eval()
++    multi_test = is_multi(net.cfg) and split_name == "test"  # [MULTI] per-group outputs on the one test pass
++    net.save_group_outputs = multi_test
+     with torch.no_grad():
+         for batch_idx, (vnames, seq_list, train_label_list, eval_label_list) in enumerate(loader):
+ 
+             seq_list = [ s.cuda() for s in seq_list ]
+             train_label_list = [ s.cuda() for s in train_label_list ]
+             video_saves = net(seq_list, train_label_list)
++            if multi_test:
++                save_group_outputs(vnames, video_saves, savedir, loader.dataset)
+             save_results(ckpt, vnames, eval_label_list, video_saves)
+ 
++    net.save_group_outputs = False
+     net.train()
++    if multi_test:  # [MULTI] test labels are not read: save predictions only
++        print("[MULTI] test metrics not computed (labels not read); predictions saved")
++        ckpt.save(os.path.join(savedir, "%d.gz" % (global_step+1)))
++        return ckpt
+     ckpt.compute_metrics()
+ 
+     log_dict = {}
+@@ -160,6 +188,9 @@
+     if cfg.dataset == 'epic':
+         from .models.blocks_SepVerbNoun import FACT
+         net = FACT(cfg, dataset.input_dimension, 98, 301)
++    elif is_multi(cfg):  # [MULTI] K label groups, group 0 primary
++        from .models.blocks_MultiHead import FACT
++        net = FACT(cfg, dataset.input_dimension, dataset.group_sizes, dataset.group_names, dataset.group_types)
+     else:
+         from .models.blocks import FACT
+         net = FACT(cfg, dataset.input_dimension, dataset.nclasses)
+@@ -201,6 +232,8 @@
+     os.makedirs(val_savedir, exist_ok=True)
+     os.makedirs(test_savedir, exist_ok=True)
+ 
++    select_last = is_multi(cfg) and cfg.MULTI.select == "last"  # [MULTI]
++    assert (not is_multi(cfg)) or cfg.MULTI.select in ("best", "last"), cfg.MULTI.select
+     print(f'Start Training from Epoch {start_epoch}...')
+     for eidx in range(start_epoch, cfg.epoch):
+ 
+@@ -227,11 +260,18 @@
+                 torch.nn.utils.clip_grad_norm_(net.parameters(), cfg.clip_grad_norm)
+             optimizer.step()
+ 
+-            if not is_atr_task(cfg):
++            if is_multi(cfg):  # [MULTI] train metrics only on streams with primary labels
++                keep = [i for i, e in enumerate(eval_label_list) if e is not None]
++                save_results(ckpt, [vnames[i] for i in keep], [eval_label_list[i] for i in keep], [video_saves[i] for i in keep])
++                for i, e in enumerate(eval_label_list):
++                    if e is None:
++                        print(f"Iter{global_step+1} {vnames[i]} [no primary labels] " +
++                              ", ".join(f"{k}:{v:.2f}" for k, v in video_saves[i]['loss'].items()))
++            elif not is_atr_task(cfg):
+                 save_results(ckpt, vnames, eval_label_list, video_saves)
+ 
+             # print some progress information
+-            if (global_step+1) % cfg.aux.print_every == 0:
++            if (global_step+1) % cfg.aux.print_every == 0 and (is_atr_task(cfg) or len(ckpt.videos) > 0):  # [MULTI] guard
+ 
+                 log_dict = {}
+                 string = "Iter%d, " % (global_step+1)
+@@ -267,7 +307,9 @@
+                     )
+ 
+             # test and save model every x iterations
+-            if global_step != 0 and (global_step+1) % cfg.aux.eval_every == 0:
++            if global_step != 0 and (global_step+1) % cfg.aux.eval_every == 0 and select_last:  # [MULTI] no val selection
++                net.save_model(ckptdir + '/network.iter-' + str(global_step+1) + '.net')
++            elif global_step != 0 and (global_step+1) % cfg.aux.eval_every == 0:
+                 val_ckpt = evaluate(global_step, net, valloader, run, val_savedir, "val")
+                 network_file = ckptdir + '/network.iter-' + str(global_step+1) + '.net'
+                 net.save_model(network_file)
+@@ -287,7 +329,10 @@
+                 g['lr'] = cfg.lr * 0.1
+             print('------------------------------------Update Learning rate--------------------------------')
+ 
+-    if best_model_path is not None and os.path.exists(best_model_path):
++    if select_last:  # [MULTI] final model, no val selection
++        net.save_model(ckptdir + '/network.iter-' + str(global_step) + '.net')
++        print(f"[MULTI] select=last: testing the final model (iter {global_step})")
++    elif best_model_path is not None and os.path.exists(best_model_path):
+         print(f"Loading best model from {best_model_path} (val metric={best_metric:.2f})")
+         ckpt = torch.load(best_model_path, map_location="cpu")
+         if 'frame_pe.pe' in ckpt:
+@@ -299,6 +344,8 @@
+         print("No validation checkpoint selected; using last model for test.")
+ 
+     evaluate(global_step, net, testloader, run, test_savedir, "test")
++    if is_multi(cfg) and torch.cuda.is_available():  # [MULTI] resource record
++        print(f"[MULTI] peak GPU memory allocated {torch.cuda.max_memory_allocated()/2**30:.2f} GiB, reserved {torch.cuda.max_memory_reserved()/2**30:.2f} GiB")
+     if best_ckpt is not None and not is_atr_task(cfg):
+         print(f'Best Checkpoint: {best_ckpt.iteration}')
+         best_ckpt.eval_edit = True
+diff --git a/third_party/fact/src/utils/dataset.py b/third_party/fact/src/utils/dataset.py
+--- a/third_party/fact/src/utils/dataset.py
++++ b/third_party/fact/src/utils/dataset.py
+@@ -131,6 +131,20 @@
+         return len(self.video_list)
+ 
+ 
++class MultiLabel():
++    """[MULTI] per-stream labels of all groups. cls: T x Kc int64 (column 0 = primary; -100 = absent/masked);
++    ml: T x sum(n_ml) float multi-hot; ml_mask: T x Km float (0 = invalid frame or family absent)."""
++
++    def __init__(self, cls, ml, ml_mask):
++        self.cls, self.ml, self.ml_mask = cls, ml, ml_mask
++
++    def cuda(self):
++        return MultiLabel(self.cls.cuda(), self.ml.cuda(), self.ml_mask.cuda())
++
++    def __len__(self):
++        return self.cls.shape[0]
++
++
+ class DataLoader():
+ 
+     def __init__(self, dataset: Dataset, batch_size, shuffle=False):
+@@ -176,7 +190,11 @@
+         for vname in videos:
+             sequence, train_label, eval_label = self.dataset[vname]
+             batch_sequence.append(torch.from_numpy(sequence))
+-            if isinstance(train_label, dict):
++            if isinstance(train_label, dict) and "cls" in train_label:  # [MULTI]
++                batch_train_label.append(MultiLabel(torch.from_numpy(train_label["cls"]).long(),
++                                                    torch.from_numpy(train_label["ml"]).float(),
++                                                    torch.from_numpy(train_label["ml_mask"]).float()))
++            elif isinstance(train_label, dict):
+                 batch_train_label.append({
+                     "target": torch.from_numpy(train_label["target"]).float(),
+                     "mask": torch.from_numpy(train_label["mask"]).float(),
+@@ -327,6 +345,24 @@
+             }
+             average_transcript_len = avg_by_task[impact_task]
+ 
++    elif str(cfg.dataset).lower() == "impact_multi":
++        # [MULTI] multi-label bench: features/<s>.npy (D x T); cls family: groundTruth_<g>/<s>.txt; ml family:
++        # groundTruth_<g>/<s>.npy (T x n multi-hot) + mask_<g>/<s>.npy; cfg.MULTI.maps[k] mapping of group k;
++        # splits/{train,val,test}.<split>.bundle. Group 0 = primary.
++        impact_root = cfg.impact_root
++        groups = list(cfg.MULTI.groups)
++        assert len(groups) >= 1 and len(groups) == len(cfg.MULTI.maps) == len(cfg.MULTI.types), (groups, cfg.MULTI.maps, cfg.MULTI.types)
++        map_fname = os.path.join(impact_root, cfg.MULTI.maps[0])
++        groundTruth_path = os.path.join(impact_root, f'groundTruth_{groups[0]}')
++        feature_path = cfg.impact_feature_root if cfg.impact_feature_root else os.path.join(impact_root, 'features')
++        train_split_fname = os.path.join(impact_root, 'splits', f'train.{cfg.split}.bundle')
++        test_split_fname = os.path.join(impact_root, 'splits', f'test.{cfg.split}.bundle')
++        val_split_fname = os.path.join(impact_root, 'splits', f'val.{cfg.split}.bundle')
++        feature_transpose = True
++        bg_class = cfg.bg_class if isinstance(cfg.bg_class, list) else [cfg.bg_class]
++        assert cfg.average_transcript_len > 0
++        average_transcript_len = cfg.average_transcript_len
++
+     else: # if dataset data is not defined here, try reading from the config file
+         map_fname = cfg.map_fname
+         feature_path = cfg.feature_path
+@@ -348,6 +384,15 @@
+     label2index, index2label = load_action_mapping(map_fname)
+     nclasses = len(label2index)
+ 
++    multi = str(cfg.dataset).lower() == "impact_multi"  # [MULTI]
++    if multi:
++        group_names = list(cfg.MULTI.groups)
++        group_types = list(cfg.MULTI.types)
++        group_maps = [load_action_mapping(os.path.join(impact_root, m)) for m in cfg.MULTI.maps]
++        group_sizes = [len(m[0]) for m in group_maps]
++        group_gt = [os.path.join(impact_root, f'groundTruth_{g}') for g in group_names]
++        print("[MULTI] groups", list(zip(group_names, group_types, group_sizes)), "aux logit channels", sum(group_sizes[1:]))
++
+     def read_split_bundle(split_fname):
+         with open(split_fname, 'r') as f:
+             return [line.strip() for line in f.read().split('\n') if line.strip()]
+@@ -386,6 +431,60 @@
+         Output:
+             feature, label_for_training, label_for_evaluation
+     """
++    def load_video_multi(vname, part):
++        # [MULTI] feature (T x D), train label dict(cls, ml, ml_mask), eval label (primary list or None).
++        # train: every family present is read (absent -> masked); val: primary only (must exist);
++        # test: NO label file is read (T from the features; predictions only, test metrics not computed).
++        vname = _strip_txt_suffix(vname)
++        feature = load_feature(feature_path, vname, feature_transpose)
++        l = feature.shape[0]
++        n_cls = sum(t == 'cls' for t in group_types)
++        ml_sizes = [n for n, t in zip(group_sizes, group_types) if t == 'ml']
++        cls = np.full((l, n_cls), -100, dtype=np.int64)
++        ml = np.zeros((l, sum(ml_sizes)), dtype=np.float32)
++        ml_mask = np.zeros((l, len(ml_sizes)), dtype=np.float32)
++        gt_label = None
++        absent = []
++        if part != 'test':
++            fn = os.path.join(groundTruth_path, vname + '.txt')
++            if os.path.exists(fn):
++                with open(fn) as f:
++                    gt_label = [ label2index[line] for line in f.read().split('\n')[:-1] ]
++                l = min(l, len(gt_label))
++                feature, gt_label = feature[:l], gt_label[:l]
++                cls, ml, ml_mask = cls[:l], ml[:l], ml_mask[:l]
++                cls[:, 0] = gt_label
++            else:
++                assert part == 'train', f"[MULTI] {part} stream {vname} has no primary ({group_names[0]}) labels"
++                absent.append(group_names[0])
++        if part == 'train':
++            ci, mi, mo = 1, 0, 0
++            for k in range(1, len(group_names)):
++                n = group_sizes[k]
++                if group_types[k] == 'cls':
++                    fn = os.path.join(group_gt[k], vname + '.txt')
++                    if os.path.exists(fn):
++                        with open(fn) as f:
++                            ids = [ group_maps[k][0][line] for line in f.read().split('\n')[:-1] ][:l]
++                        cls[:len(ids), ci] = ids
++                    else:
++                        absent.append(group_names[k])
++                    ci += 1
++                else:
++                    fn = os.path.join(group_gt[k], vname + '.npy')
++                    if os.path.exists(fn):
++                        y = np.load(fn).astype(np.float32)[:l]
++                        m = np.load(os.path.join(impact_root, f'mask_{group_names[k]}', vname + '.npy'))[:l]
++                        assert y.shape[1] == n, (fn, y.shape, n)
++                        ml[:len(y), mo:mo + n] = y
++                        ml_mask[:len(y), mi] = ((m > 0) & (y.sum(axis=1) > 0)).astype(np.float32)  # released ATR mask rule
++                    else:
++                        absent.append(group_names[k])
++                    mi += 1; mo += n
++            print(f"[MULTI] train stream {vname}: T={l}, absent families (loss masked): {absent if absent else 'none'}")
++        assert cfg.sr == 1, "[MULTI] sr > 1 not supported"
++        return feature, {"cls": cls, "ml": ml, "ml_mask": ml_mask}, gt_label
++
+     def load_video(vname):
+         vname = _strip_txt_suffix(vname)
+         feature = load_feature(feature_path, vname, feature_transpose) # should be T x D or T x D x H x W
+@@ -443,13 +542,32 @@
+     
+     test_video_list = read_split_bundle(test_split_fname)
+     test_video_list = sanitize_video_list(test_video_list, "test")
+-    test_dataset = Dataset(test_video_list, nclasses, load_video, bg_class)
++    if multi:  # [MULTI]
++        load_train = lambda v: load_video_multi(v, 'train')
++        load_val = lambda v: load_video_multi(v, 'val')
++        load_test = lambda v: load_video_multi(v, 'test')
++        # primary labels must exist for every val stream; test labels are never read. A bench with per-family
++        # test bundles (splits/test_<family>.<split>.bundle) may contain test streams without primary labels.
++        def _has_primary(v):
++            return os.path.exists(os.path.join(groundTruth_path, _strip_txt_suffix(v) + '.txt'))
++        tj = os.path.join(impact_root, 'splits', f'test_{group_names[0]}.{cfg.split}.bundle')
++        if os.path.exists(tj):
++            no_p = [v for v in test_video_list if not _has_primary(v)]
++            assert not (set(read_split_bundle(tj)) & set(no_p)), "primary test stream without primary file"
++            print(f"[MULTI] test: {len(test_video_list)} streams, {len(no_p)} without primary labels (hand-family test streams):", no_p)
++        else:
++            assert all(_has_primary(v) for v in test_video_list), "[MULTI] test stream without primary labels"
++    else:
++        load_train = load_val = load_test = load_video
++    test_dataset = Dataset(test_video_list, nclasses, load_test, bg_class)
+ 
+     val_dataset = None
+     if val_split_fname is not None and os.path.exists(val_split_fname):
+         val_video_list = read_split_bundle(val_split_fname)
+         val_video_list = sanitize_video_list(val_video_list, "val")
+-        val_dataset = Dataset(val_video_list, nclasses, load_video, bg_class)
++        if multi:  # [MULTI]
++            assert all(_has_primary(v) for v in val_video_list), "[MULTI] val stream without primary labels"
++        val_dataset = Dataset(val_video_list, nclasses, load_val, bg_class)
+     else:
+         if val_split_fname is None:
+             print("WARNING: No val split configured; using test split for validation.")
+@@ -462,7 +580,9 @@
+     else:
+         video_list = read_split_bundle(train_split_fname)
+         video_list = sanitize_video_list(video_list, "train")
+-        dataset = Dataset(video_list, nclasses, load_video, bg_class)
++        dataset = Dataset(video_list, nclasses, load_train, bg_class)
++        if multi:  # [MULTI]
++            print(f"[MULTI] train: {len(video_list)} streams, {sum(not _has_primary(v) for v in video_list)} without primary labels")
+         
+     dataset.average_transcript_len = average_transcript_len
+     dataset.label2index = label2index
+@@ -473,5 +593,10 @@
+     test_dataset.average_transcript_len = average_transcript_len
+     test_dataset.label2index = label2index
+     test_dataset.index2label = index2label
++    for d in (dataset, val_dataset, test_dataset):  # [MULTI]
++        d.group_names = group_names if multi else None
++        d.group_types = group_types if multi else ['cls']
++        d.group_sizes = group_sizes if multi else [nclasses]
++        d.group_index2label = [m[1] for m in group_maps] if multi else [index2label]
+ 
+     return dataset, val_dataset, test_dataset
+diff --git a/third_party/fact/src/utils/evaluate.py b/third_party/fact/src/utils/evaluate.py
+--- a/third_party/fact/src/utils/evaluate.py
++++ b/third_party/fact/src/utils/evaluate.py
+@@ -157,7 +157,7 @@
+ 
+     def average_losses(self):
+         losses = [v.loss for v in self.videos.values()]
+-        self.loss = easy_reduce(losses, mode='mean')
++        self.loss = easy_reduce(losses, mode='mean', skip_nan=True)  # [MULTI] masked aux losses are NaN
+ 
+     def _per_video_metrics(self, gt_label, pred_label):
+ 

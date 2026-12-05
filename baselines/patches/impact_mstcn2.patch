@@ -1,0 +1,46 @@
+# Upstream : https://github.com/Kratos-Wen/IMPACT
+# Commit   : 4fed5faa5f05f7aece55712e458defa1f372b248
+# Applies to: third_party/ms_tcn2 (MS-TCN++ of the benchmark)
+# Change   : --input_dim sets the input feature dimension; the state annotation of a stream is found from its name.
+# Apply    : git apply <this file>   (from the root of a clean checkout of the commit; see apply_patches.py)
+diff --git a/third_party/ms_tcn2/batch_gen.py b/third_party/ms_tcn2/batch_gen.py
+--- a/third_party/ms_tcn2/batch_gen.py
++++ b/third_party/ms_tcn2/batch_gen.py
+@@ -2,6 +2,7 @@
+ 
+ import torch
+ import numpy as np
++from impact_split_utils import annotation_filename_from_video_stem
+ import random
+ import json
+ import os
+@@ -40,8 +41,7 @@
+             if "i3d" in vid:
+                 features = features.transpose()
+             file_name = vid.split('/')[-1].split('.')[0]
+-            d, t = file_name.split('_')[:2]  # remove the last part of the file name, which is the camera id
+-            with open(os.path.join(self.gt_path, f"{d}_{t}_color_front_clipped_asr.json"), 'r') as file_ptr:
++            with open(os.path.join(self.gt_path, annotation_filename_from_video_stem(file_name)), 'r') as file_ptr:
+                 content = json.load(file_ptr)
+ 
+             classes = np.zeros((features.shape[1], 17))
+diff --git a/third_party/ms_tcn2/main.py b/third_party/ms_tcn2/main.py
+--- a/third_party/ms_tcn2/main.py
++++ b/third_party/ms_tcn2/main.py
+@@ -48,6 +48,7 @@
+ parser.add_argument('--camera', default='front', choices=['front', 'left', 'right', 'top', 'ego'], help='Camera/view to train on when --split_dir is used')
+ parser.add_argument('--annotation_dir', default=None, help='Annotation directory. Defaults to ../data/IMPACT_ASR when --split_dir is used')
+ parser.add_argument('--feature_dir', default=None, help='Explicit feature directory for the selected experiment/camera')
++parser.add_argument('--input_dim', default=0, type=int, help='Input feature dimension (overrides the experiment default when > 0)')
+ 
+ args = parser.parse_args()
+ 
+@@ -60,6 +61,8 @@
+     features_dim = 1024
+ elif args.experiment == "videomae":
+     features_dim = 1408
++if args.input_dim > 0:
++    features_dim = args.input_dim
+ 
+ num_layers_PG = args.num_layers_PG
+ num_layers_R = args.num_layers_R

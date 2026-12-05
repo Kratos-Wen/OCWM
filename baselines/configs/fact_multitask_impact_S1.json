@@ -1,0 +1,18 @@
+{
+ "name": "fact_multitask_impact_S1",
+ "method": "FACT",
+ "results": [
+  "IMPACT state and steps",
+  "IMPACT hands"
+ ],
+ "dataset": "impact",
+ "split": "S1",
+ "input": "V-JEPA",
+ "bench": "IMPACT S1: prepare.py impact-multitask (one head per label family), features = V-JEPA",
+ "runner": "run_fact.py",
+ "stages": [
+  "train"
+ ],
+ "selection": "best validation F1@50 of the configuration head",
+ "multitask": true
+}

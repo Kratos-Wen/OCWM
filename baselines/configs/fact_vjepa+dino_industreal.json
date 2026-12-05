@@ -1,0 +1,18 @@
+{
+ "name": "fact_vjepa+dino_industreal",
+ "method": "FACT",
+ "results": [
+  "IndustReal",
+  "IMPACT state at 0.5 / 1 / 2 s"
+ ],
+ "dataset": "industreal",
+ "split": "official",
+ "input": "V-JEPA+DINO",
+ "bench": "IndustReal: prepare.py industreal (state label), features = V-JEPA+DINO",
+ "runner": "run_fact.py",
+ "stages": [
+  "train",
+  "posteriors"
+ ],
+ "selection": "best validation F1@50"
+}

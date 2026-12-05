@@ -1,0 +1,20 @@
+{
+ "name": "latent_predictor_impact_S2",
+ "method": "Latent predictor",
+ "results": [
+  "IMPACT state and steps"
+ ],
+ "dataset": "impact",
+ "split": "S2",
+ "input": "V-JEPA",
+ "bench": "IMPACT S2: prepare.py impact (configuration label), features = V-JEPA",
+ "runner": "world_models/run.py",
+ "stages": [
+  "train",
+  "predict"
+ ],
+ "selection": "IMPACT S2 has no validation split: the S1 schedule (24,000 updates) and the checkpoint of the S1 probe's update (4000)",
+ "model": "latent",
+ "updates": 24000,
+ "probe_step": 4000
+}

@@ -1,0 +1,19 @@
+{
+ "name": "fact_vjepa+dino_impact_S1",
+ "method": "FACT",
+ "results": [
+  "IMPACT state and steps",
+  "ablations",
+  "IMPACT state at 0.5 / 1 / 2 s"
+ ],
+ "dataset": "impact",
+ "split": "S1",
+ "input": "V-JEPA+DINO",
+ "bench": "IMPACT S1: prepare.py impact (configuration label), features = V-JEPA+DINO",
+ "runner": "run_fact.py",
+ "stages": [
+  "train",
+  "posteriors"
+ ],
+ "selection": "released rule: best validation F1@50"
+}

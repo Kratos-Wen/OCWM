@@ -1,0 +1,25 @@
+{
+  "dataset": "impact",
+  "decoding": {"S1": "impact_S1.json", "S2": "impact_S2.json"},
+  "completion_rule": {"lag": 6, "min_run": 0, "split": 0},
+  "rows": {
+    "independent_chains": {"chains": "free", "change_detector": false},
+    "independent_chains_detector": {"chains": "free", "change_detector": true},
+    "ranked_chains": {"chains": "ranked", "change_detector": false},
+    "ranked_chains_detector": {"chains": "ranked", "change_detector": true},
+    "graph": {"change_detector": false},
+    "full": {"change_detector": true},
+    "component_marginals": {"observation": "component_head", "change_detector": true},
+    "learned_rates": {"change_detector": true, "steps": {"S1": 560, "S2": 530}},
+    "fact": {
+      "observation": "segmenter", "segmenter": "fact", "observation_weight": 0.03125,
+      "change_detector": {"direction": "causal", "inputs": "z_and_delta", "window_s": 2, "kappa": 1.0, "epsilon": 0.001},
+      "completion_rule": {"lag": 30, "min_run": 15, "split": 3}
+    },
+    "actfusion": {
+      "observation": "segmenter", "segmenter": "actfusion", "observation_weight": 0.03125,
+      "change_detector": {"direction": "forward", "inputs": "z_and_delta", "window_s": 2, "kappa": 2.0, "epsilon": 0.01},
+      "completion_rule": {"lag": 4, "min_run": 3, "split": 0}
+    }
+  }
+}

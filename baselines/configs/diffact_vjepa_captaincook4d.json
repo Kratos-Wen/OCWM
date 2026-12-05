@@ -1,0 +1,17 @@
+{
+ "name": "diffact_vjepa_captaincook4d",
+ "method": "DiffAct",
+ "results": [
+  "CaptainCook4D"
+ ],
+ "dataset": "captaincook4d",
+ "split": "official",
+ "input": "V-JEPA",
+ "bench": "CaptainCook4D: prepare.py captaincook4d (step in progress, 10 fps), features = V-JEPA",
+ "runner": "run_diffact.py",
+ "stages": [
+  "train",
+  "predict"
+ ],
+ "selection": "released rule: final epoch"
+}

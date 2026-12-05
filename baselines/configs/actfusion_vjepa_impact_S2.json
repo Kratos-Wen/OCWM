@@ -1,0 +1,20 @@
+{
+ "name": "actfusion_vjepa_impact_S2",
+ "method": "ActFusion",
+ "results": [
+  "IMPACT state and steps",
+  "IMPACT hands"
+ ],
+ "dataset": "impact",
+ "split": "S2",
+ "input": "V-JEPA",
+ "bench": "IMPACT S2: prepare.py impact (configuration label), features = V-JEPA",
+ "runner": "run_actfusion.py",
+ "stages": [
+  "train",
+  "predict"
+ ],
+ "selection": "IMPACT S2 has no validation split: S1 twin's best validation epoch + 1 epochs, final model",
+ "sample_rate": 4,
+ "epochs": 876
+}

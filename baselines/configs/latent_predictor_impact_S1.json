@@ -1,0 +1,20 @@
+{
+ "name": "latent_predictor_impact_S1",
+ "method": "Latent predictor",
+ "results": [
+  "IMPACT state and steps"
+ ],
+ "dataset": "impact",
+ "split": "S1",
+ "input": "V-JEPA",
+ "bench": "IMPACT S1: prepare.py impact (configuration label), features = V-JEPA",
+ "runner": "world_models/run.py",
+ "stages": [
+  "train",
+  "schedule",
+  "predict"
+ ],
+ "selection": "updates among 3,000 / 6,000 / 12,000 / 24,000 and probe checkpoint (every 250 updates) by validation macro-F1 of the probe; selected: 24,000 updates, update 4000",
+ "model": "latent",
+ "updates": 24000
+}

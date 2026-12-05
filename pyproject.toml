@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ocwm"
+version = "1.0.0"
+description = "Object-configuration world model for procedural video understanding"
+readme = "README.md"
+license = {file = "LICENSE"}
+authors = [
+    {name = "Di Wen"}, {name = "Wenhao Guo"}, {name = "Kailun Yang"}, {name = "Yufan Chen"},
+    {name = "Junwei Zheng"}, {name = "Ruiping Liu"}, {name = "Rainer Stiefelhagen"}, {name = "Kunyu Peng"},
+]
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26,<2", "scipy>=1.11", "scikit-learn>=1.2"]
+
+[project.optional-dependencies]
+# observation network: training, prediction and feature extraction
+network = ["torch>=2.1", "torchvision>=0.16", "decord>=0.6", "pillow>=10", "tqdm>=4"]
+
+[project.scripts]
+ocwm = "ocwm.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ocwm*"]
+
+[tool.setuptools.package-data]
+"ocwm.datasets" = ["splits/impact/*/*.txt"]
+"ocwm.third_party.actfusion" = ["LICENSE", "README.md"]
+"ocwm.third_party.impact_psr" = ["*.json", "LICENSE", "README.md"]
+"ocwm.third_party.industreal_psr" = ["*.json", "LICENSE", "README.md"]
+"ocwm.third_party.ms_tcn2" = ["LICENSE", "README.md"]

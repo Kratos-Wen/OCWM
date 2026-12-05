@@ -1,0 +1,6 @@
+{
+  "benchmark": "${OCWM_DATA_ROOT}/impact/benchmark",
+  "split": 2,
+  "ocwm": {"outputs": "${OCWM_RUN_ROOT}/impact_S2/observations/{stream}.npz"},
+  "others": {}
+}

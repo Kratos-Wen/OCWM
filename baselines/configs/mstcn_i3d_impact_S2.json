@@ -1,0 +1,20 @@
+{
+ "name": "mstcn_i3d_impact_S2",
+ "method": "MS-TCN++",
+ "results": [
+  "IMPACT state and steps"
+ ],
+ "dataset": "impact",
+ "split": "S2",
+ "input": "I3D (released)",
+ "bench": "IMPACT S2: prepare.py impact (configuration label), features = I3D (released)",
+ "runner": "run_mstcn.py",
+ "stages": [
+  "state-train",
+  "state-predict --checkpoint <out models dir>/epoch-400.model"
+ ],
+ "selection": "the benchmark's released recipe: 400 epochs, the epoch-400 model (as the released S1 model)",
+ "epochs": 400,
+ "input_dim": 1024,
+ "frames_first": true
+}

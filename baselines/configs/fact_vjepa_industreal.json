@@ -1,0 +1,16 @@
+{
+ "name": "fact_vjepa_industreal",
+ "method": "FACT",
+ "results": [
+  "IndustReal"
+ ],
+ "dataset": "industreal",
+ "split": "official",
+ "input": "V-JEPA",
+ "bench": "IndustReal: prepare.py industreal (state label), features = V-JEPA",
+ "runner": "run_fact.py",
+ "stages": [
+  "train"
+ ],
+ "selection": "best validation F1@50"
+}

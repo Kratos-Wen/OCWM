@@ -1,0 +1,18 @@
+{
+ "name": "diffact_vjepa_industreal",
+ "method": "DiffAct",
+ "results": [
+  "IndustReal"
+ ],
+ "dataset": "industreal",
+ "split": "official",
+ "input": "V-JEPA",
+ "bench": "IndustReal: prepare.py industreal (state label), features = V-JEPA",
+ "runner": "run_diffact.py",
+ "stages": [
+  "train",
+  "predict"
+ ],
+ "selection": "released rule: final epoch; temporal sample rate chosen on validation among 1 and 4 (selected: 1)",
+ "sample_rate": 1
+}

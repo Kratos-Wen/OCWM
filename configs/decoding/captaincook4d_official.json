@@ -1,0 +1,12 @@
+{
+  "dataset": "captaincook4d",
+  "split": "official",
+  "observation_weight": 0.5,
+  "change_detector": {
+    "direction": "causal",
+    "inputs": "z_and_delta",
+    "window_s": 2,
+    "kappa": 4.0,
+    "epsilon": 0.05
+  }
+}

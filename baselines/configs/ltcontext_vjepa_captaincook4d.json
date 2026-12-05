@@ -1,0 +1,17 @@
+{
+ "name": "ltcontext_vjepa_captaincook4d",
+ "method": "LTContext",
+ "results": [
+  "CaptainCook4D"
+ ],
+ "dataset": "captaincook4d",
+ "split": "official",
+ "input": "V-JEPA",
+ "bench": "CaptainCook4D: prepare.py captaincook4d (step in progress, 10 fps), features = V-JEPA",
+ "runner": "run_ltcontext.py",
+ "stages": [
+  "train",
+  "predict"
+ ],
+ "selection": "released best-checkpoint rule on validation"
+}

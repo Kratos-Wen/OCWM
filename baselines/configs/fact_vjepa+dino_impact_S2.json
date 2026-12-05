@@ -1,0 +1,20 @@
+{
+ "name": "fact_vjepa+dino_impact_S2",
+ "method": "FACT",
+ "results": [
+  "IMPACT state and steps",
+  "ablations",
+  "IMPACT state at 0.5 / 1 / 2 s"
+ ],
+ "dataset": "impact",
+ "split": "S2",
+ "input": "V-JEPA+DINO",
+ "bench": "IMPACT S2: prepare.py impact (configuration label), features = V-JEPA+DINO",
+ "runner": "run_fact.py",
+ "stages": [
+  "train",
+  "posteriors"
+ ],
+ "selection": "IMPACT S2 has no validation split: fixed schedule of ceil(S1 best validation iteration / S1 training streams) epochs, final network",
+ "epochs": 94
+}

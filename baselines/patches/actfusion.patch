@@ -1,0 +1,246 @@
+# Upstream : https://github.com/gongda0e/ActFusion
+# Commit   : 00ba6c1df0ac30cfcb90110278dd3616a589ced4
+# Applies to: repository root (ActFusion)
+# Change   : Validation (selection) and held-out test lists, best-TAS checkpoint, --tas-only, resumable best-model state, mapping path from
+# root_data_dir, guards for streams without a boundary or without labelled segments.
+# Apply    : git apply <this file>   (from the root of a clean checkout of the commit; see apply_patches.py)
+diff --git a/main.py b/main.py
+index cbbbad6..8b81aa0 100755
+--- a/main.py
++++ b/main.py
+@@ -34,6 +34,7 @@ if __name__ == '__main__':
+     parser.add_argument('--test', action='store_true', help='only test mode')
+     parser.add_argument('--result_dir', type=str, default='actfusion')
+     parser.add_argument('--ckpt', action='store_true', help='inference with checkpoint models')
++    parser.add_argument('--tas-only', action='store_true', help='skip long-term anticipation inference')
+ 
+     args = parser.parse_args()
+ 
+@@ -73,8 +74,12 @@ if __name__ == '__main__':
+ 
+     train_video_list = np.loadtxt(os.path.join(
+         root_data_dir, dataset_name, 'splits', f'train.split{split}.bundle'), dtype=str)
+-    test_video_list = np.loadtxt(os.path.join(
+-        root_data_dir, dataset_name, 'splits', f'test.split{split}.bundle'), dtype=str)
++    default_test = os.path.join(
++        root_data_dir, dataset_name, 'splits', f'test.split{split}.bundle')
++    evaluation_split = (
++        heldout_split_file if args.test else selection_split_file
++    ) if ('heldout_split_file' in all_params and 'selection_split_file' in all_params) else default_test
++    test_video_list = np.loadtxt(evaluation_split, dtype=str)
+ 
+     train_video_list = [i.split('.')[0] for i in train_video_list]
+     test_video_list = [i.split('.')[0] for i in test_video_list]
+@@ -119,7 +124,14 @@ if __name__ == '__main__':
+         if args.ckpt:
+             model_path = os.path.join('ckpt', dataset_name, 'split'+str(args.split)+'.model')
+         else:
+-            model_path = os.path.join('result', args.result_dir, dataset_name, 'split'+str(args.split), 'best_combined_model.pth')
++            checkpoint_name = (
++                'best_tas_model.pth'
++                if all_params.get('checkpoint_selection', 'tas') == 'tas'
++                else 'best_combined_model.pth'
++            )
++            model_path = os.path.join(
++                'result', args.result_dir, dataset_name, 'split'+str(args.split), checkpoint_name
++            )
+         print("model loaded:", model_path)
+         result_path = os.path.join('result', args.result_dir, dataset_name, 'split'+str(args.split))
+ 
+@@ -129,13 +141,14 @@ if __name__ == '__main__':
+             test_test_dataset, mode, device, label_dir,
+             result_dir=result_path, model_path=model_path, args=args, all_params=all_params, obs_p=1.0)
+         
+-        print("LTA inference")
+-        obs_ps = [0.2, 0.3]
+-        for obs_p in obs_ps:
+-            print("LTA inference: obs_p", obs_p)
+-            test_result_dict = trainer.test(
+-                test_test_dataset, mode, device, label_dir, args=args,
+-                result_dir=result_path, model_path=model_path, all_params=all_params, obs_p=obs_p)
++        if not args.tas_only:
++            print("LTA inference")
++            obs_ps = [0.2, 0.3]
++            for obs_p in obs_ps:
++                print("LTA inference: obs_p", obs_p)
++                test_result_dict = trainer.test(
++                    test_test_dataset, mode, device, label_dir, args=args,
++                    result_dir=result_path, model_path=model_path, all_params=all_params, obs_p=obs_p)
+     else:
+         trainer.train(train_train_dataset, train_test_dataset, test_test_dataset,
+             loss_weights, class_weighting, soft_label,
+diff --git a/src/dataset.py b/src/dataset.py
+index 9985413..817ed4b 100755
+--- a/src/dataset.py
++++ b/src/dataset.py
+@@ -89,6 +89,8 @@ def get_boundary_seq(event_seq, boundary_smooth=None):
+ 
+     _, start_times, end_times = get_labels_start_end_time([str(int(i)) for i in event_seq])
+     boundaries = start_times[1:]
++    if len(boundaries) == 0:   # a single-segment stream has no boundary
++        return boundary_seq
+     assert min(boundaries) > 0
+     boundary_seq[boundaries] = 1
+     boundary_seq[[i-1 for i in boundaries]] = 1
+@@ -174,7 +176,7 @@ class VideoFeatureDataset(Dataset):
+             feature = feature.T   # F x T
+ 
+             boundary = boundary.unsqueeze(0)
+-            boundary /= boundary.max()  # normalize again
++            if boundary.max() > 0: boundary /= boundary.max()  # normalize again (a crop without any boundary stays all-zero)
+ 
+         if self.mode == 'test':
+ 
+diff --git a/src/trainer.py b/src/trainer.py
+index 3e78c8d..7a8ddfc 100755
+--- a/src/trainer.py
++++ b/src/trainer.py
+@@ -62,6 +62,14 @@ class Trainer:
+                     optimizer.load_state_dict(saved_state['optimizer'])
+                     restore_epoch = saved_state['epoch']
+                     step = saved_state['step']
++                    self.best_tas_acc = float(saved_state.get('best_tas_acc', self.best_tas_acc))
++                    self.best_lta_moc = float(saved_state.get('best_lta_moc', self.best_lta_moc))
++                    self.best_both_score = float(saved_state.get('best_both_score', self.best_both_score))
++                    self.best_tas_metrics = saved_state.get('best_tas_metrics', self.best_tas_metrics)
++                    self.best_lta_metrics = saved_state.get('best_lta_metrics', self.best_lta_metrics)
++                    self.best_combined_metrics = saved_state.get(
++                        'best_combined_metrics', self.best_combined_metrics
++                    )
+ 
+         if class_weighting:
+             class_weights = train_train_dataset.get_class_weights()
+@@ -141,7 +149,13 @@ class Trainer:
+                     'model': self.model.state_dict(),
+                     'optimizer': optimizer.state_dict(),
+                     'epoch': epoch,
+-                    'step': step
++                    'step': step,
++                    'best_tas_acc': self.best_tas_acc,
++                    'best_lta_moc': self.best_lta_moc,
++                    'best_both_score': self.best_both_score,
++                    'best_tas_metrics': self.best_tas_metrics,
++                    'best_lta_metrics': self.best_lta_metrics,
++                    'best_combined_metrics': self.best_combined_metrics,
+                 }
+ 
+             if epoch % log_freq == 0:
+@@ -163,27 +177,26 @@ class Trainer:
+                         result_dir=result_dir, model_path=None, all_params=all_params, obs_p=1.0)
+                     w_ = self._log_tas_results(test_result_dict, w_)
+ 
+-                    # LTA inference - obs_p 0.2
+-                    test_result_dict20 = self.test(
+-                        test_test_dataset, mode, device, label_dir, args=args,
+-                        result_dir=result_dir, model_path=None, all_params=all_params, obs_p=0.2)
+-                    w_ = self._log_lta_results(test_result_dict20, w_, obs_p=0.2)
+-
+-                    # LTA inference - obs_p 0.3
+-                    test_result_dict30 = self.test(
+-                        test_test_dataset, mode, device, label_dir, args=args,
+-                        result_dir=result_dir, model_path=None, all_params=all_params, obs_p=0.3)
+-                    w_ = self._log_lta_results(test_result_dict30, w_, obs_p=0.3)
+-
+                     # === Best model saving ===
+                     tas_f1s = [test_result_dict["F1@10"], test_result_dict["F1@25"], test_result_dict["F1@50"]]
+                     tas_score = (test_result_dict["Acc"] + test_result_dict["Edit"] + sum(tas_f1s)) / (2 + len(tas_f1s))
+-                    lta_keys_02 = ["obs0.2_pred0.1", "obs0.2_pred0.2", "obs0.2_pred0.3", "obs0.2_pred0.5"]
+-                    lta_keys_03 = ["obs0.3_pred0.1", "obs0.3_pred0.2", "obs0.3_pred0.3", "obs0.3_pred0.5"]
+-                    lta_f1s_02 = [test_result_dict20.get(k, 0.0) for k in lta_keys_02]
+-                    lta_f1s_03 = [test_result_dict30.get(k, 0.0) for k in lta_keys_03]
+-                    lta_score = (sum(lta_f1s_02) + sum(lta_f1s_03)) / (len(lta_f1s_02) + len(lta_f1s_03))
+-                    self._save_best_models(tas_score, lta_score, result_dir, tas_metrics=test_result_dict, lta_metrics={'obs0.2': test_result_dict20, 'obs0.3': test_result_dict30})
++                    if getattr(args, 'tas_only', False):
++                        self._save_best_tas_model(tas_score, result_dir, test_result_dict)
++                    else:
++                        test_result_dict20 = self.test(
++                            test_test_dataset, mode, device, label_dir, args=args,
++                            result_dir=result_dir, model_path=None, all_params=all_params, obs_p=0.2)
++                        w_ = self._log_lta_results(test_result_dict20, w_, obs_p=0.2)
++                        test_result_dict30 = self.test(
++                            test_test_dataset, mode, device, label_dir, args=args,
++                            result_dir=result_dir, model_path=None, all_params=all_params, obs_p=0.3)
++                        w_ = self._log_lta_results(test_result_dict30, w_, obs_p=0.3)
++                        lta_keys_02 = ["obs0.2_pred0.1", "obs0.2_pred0.2", "obs0.2_pred0.3", "obs0.2_pred0.5"]
++                        lta_keys_03 = ["obs0.3_pred0.1", "obs0.3_pred0.2", "obs0.3_pred0.3", "obs0.3_pred0.5"]
++                        lta_f1s_02 = [test_result_dict20.get(k, 0.0) for k in lta_keys_02]
++                        lta_f1s_03 = [test_result_dict30.get(k, 0.0) for k in lta_keys_03]
++                        lta_score = (sum(lta_f1s_02) + sum(lta_f1s_03)) / (len(lta_f1s_02) + len(lta_f1s_03))
++                        self._save_best_models(tas_score, lta_score, result_dir, tas_metrics=test_result_dict, lta_metrics={'obs0.2': test_result_dict20, 'obs0.3': test_result_dict30})
+                     # =====================
+ 
+                     w.write(w_)
+@@ -212,6 +225,17 @@ class Trainer:
+                         for k,v in train_result_dict.items():
+                             print(f'Epoch {epoch} - {mode}-Train-{k} {v}')
+ 
++                if result_dir:
++                    state.update({
++                        'best_tas_acc': self.best_tas_acc,
++                        'best_lta_moc': self.best_lta_moc,
++                        'best_both_score': self.best_both_score,
++                        'best_tas_metrics': self.best_tas_metrics,
++                        'best_lta_metrics': self.best_lta_metrics,
++                        'best_combined_metrics': self.best_combined_metrics,
++                    })
++                    torch.save(state, f'{result_dir}/latest.pt')
++
+         if result_dir:
+             logger.close()
+ 
+@@ -391,7 +415,7 @@ class Trainer:
+         if model_path:
+             self.model.load_state_dict(torch.load(model_path))
+ 
+-        mapping_file = os.path.join('datasets', all_params['dataset_name'], 'mapping.txt')
++        mapping_file = os.path.join(all_params['root_data_dir'], all_params['dataset_name'], 'mapping.txt')
+         actions_dict = read_mapping_dict(mapping_file)
+         actions_dict_inv = {v: k for k, v in actions_dict.items()}
+ 
+@@ -406,7 +430,7 @@ class Trainer:
+             result_dict = {}
+             for video_idx in tqdm(range(len(test_dataset))):
+                 video, pred, label = self.test_single_video(
+-                    video_idx, test_dataset, mode, device, model_path, args, all_params, obs_p=obs_p)
++                    video_idx, test_dataset, mode, device, None, args, all_params, obs_p=obs_p)
+ 
+                 pred_ant = pred
+                 pred = [self.event_list[int(i)] for i in pred]
+@@ -539,7 +563,7 @@ class Trainer:
+             print(f'New best LTA model saved! Score: {lta_moc:.2f}')
+             if lta_metrics:
+                 print(f'  LTA Metrics - obs0.2: {lta_metrics["obs0.2"]["obs0.2_pred0.1"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.2"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.3"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.5"]:.2f}, obs0.3: {lta_metrics["obs0.3"]["obs0.3_pred0.1"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.2"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.3"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.5"]:.2f}')
+-        
++
+         # Check and save best combined model
+         if combined_score > self.best_both_score:
+             self.best_both_score = combined_score
+@@ -548,4 +572,12 @@ class Trainer:
+             print(f'New best combined model saved! Score: {combined_score:.2f} (TAS: {tas_acc:.2f}, LTA: {lta_moc:.2f})')
+             if tas_metrics and lta_metrics:
+                 print(f'  TAS Metrics - Acc: {tas_metrics["Acc"]:.2f}, Edit: {tas_metrics["Edit"]:.2f}, F1@10: {tas_metrics["F1@10"]:.2f}, F1@25: {tas_metrics["F1@25"]:.2f}, F1@50: {tas_metrics["F1@50"]:.2f}')
+-                print(f'  LTA Metrics - obs0.2: {lta_metrics["obs0.2"]["obs0.2_pred0.1"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.2"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.3"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.5"]:.2f}, obs0.3: {lta_metrics["obs0.3"]["obs0.3_pred0.1"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.2"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.3"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.5"]:.2f}')
+\ No newline at end of file
++                print(f'  LTA Metrics - obs0.2: {lta_metrics["obs0.2"]["obs0.2_pred0.1"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.2"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.3"]:.2f}/{lta_metrics["obs0.2"]["obs0.2_pred0.5"]:.2f}, obs0.3: {lta_metrics["obs0.3"]["obs0.3_pred0.1"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.2"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.3"]:.2f}/{lta_metrics["obs0.3"]["obs0.3_pred0.5"]:.2f}')
++
++    def _save_best_tas_model(self, tas_score, result_dir, tas_metrics):
++        if tas_score <= self.best_tas_acc:
++            return
++        self.best_tas_acc = tas_score
++        self.best_tas_metrics = tas_metrics
++        torch.save(self.model.state_dict(), f'{result_dir}/best_tas_model.pth')
++        print(f'New validation-selected TAS model saved! Score: {tas_score:.2f}')
+diff --git a/src/utils.py b/src/utils.py
+index 2503202..658ae1a 100755
+--- a/src/utils.py
++++ b/src/utils.py
+@@ -129,6 +129,9 @@ def f_score(recognized, ground_truth, overlap, bg_class=["background"]):
+ 
+     hits = np.zeros(len(y_label))
+ 
++    if len(y_label) == 0:   # no labelled segment: every predicted segment is a false positive
++        return 0.0, float(len(p_label)), 0.0
++
+     for j in range(len(p_label)):
+         intersection = np.minimum(p_end[j], y_end) - np.maximum(p_start[j], y_start)
+         union = np.maximum(p_end[j], y_end) - np.minimum(p_start[j], y_start)

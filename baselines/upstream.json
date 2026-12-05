@@ -1,0 +1,25 @@
+{
+  "impact": {
+    "url": "https://github.com/Kratos-Wen/IMPACT",
+    "commit": "4fed5faa5f05f7aece55712e458defa1f372b248",
+    "patches": ["impact_mstcn2.patch", "impact_diffact.patch", "impact_ltcontext.patch", "impact_fact_multitask.patch"],
+    "provides": {"MS-TCN++": "third_party/ms_tcn2", "DiffAct": "third_party/diffact", "LTContext": "third_party/ltcontext",
+                 "FACT": "third_party/fact", "released configurations": "tasks/TAS, tasks/PPR"}
+  },
+  "asquery": {
+    "url": "https://github.com/zlngan/ASQuery",
+    "commit": "091cfb1059ed8e8c1a4738caa4990a0b906d21a9",
+    "setup": "third_party/asquery/scripts/setup.sh of the IMPACT checkout (fetches the commit and applies the benchmark's impact.patch)",
+    "patches": []
+  },
+  "actfusion": {
+    "url": "https://github.com/gongda0e/ActFusion",
+    "commit": "00ba6c1df0ac30cfcb90110278dd3616a589ced4",
+    "patches": ["actfusion.patch"]
+  },
+  "actfusion_multitask": {
+    "url": "https://github.com/gongda0e/ActFusion",
+    "commit": "00ba6c1df0ac30cfcb90110278dd3616a589ced4",
+    "patches": ["actfusion_multitask.patch"]
+  }
+}

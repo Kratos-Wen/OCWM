@@ -1,0 +1,17 @@
+{
+  "dataset": "impact",
+  "split": "S1",
+  "observation_weight": 0.0625,
+  "change_detector": {
+    "direction": "forward",
+    "inputs": "z_and_delta",
+    "window_s": 2,
+    "kappa": 2.0,
+    "epsilon": 0.001
+  },
+  "completion_rule": {
+    "lag": 6,
+    "min_run": 0,
+    "split": 0
+  }
+}

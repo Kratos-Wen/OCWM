@@ -1,0 +1,17 @@
+{
+ "name": "ltcontext_vjepa_industreal",
+ "method": "LTContext",
+ "results": [
+  "IndustReal"
+ ],
+ "dataset": "industreal",
+ "split": "official",
+ "input": "V-JEPA",
+ "bench": "IndustReal: prepare.py industreal (state label), features = V-JEPA",
+ "runner": "run_ltcontext.py",
+ "stages": [
+  "train",
+  "predict"
+ ],
+ "selection": "released best-checkpoint rule on validation"
+}

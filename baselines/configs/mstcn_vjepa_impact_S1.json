@@ -1,0 +1,20 @@
+{
+ "name": "mstcn_vjepa_impact_S1",
+ "method": "MS-TCN++",
+ "results": [
+  "IMPACT state and steps",
+  "IMPACT hands"
+ ],
+ "dataset": "impact",
+ "split": "S1",
+ "input": "V-JEPA",
+ "bench": "IMPACT S1: prepare.py impact (configuration label), features = V-JEPA",
+ "runner": "run_mstcn.py",
+ "stages": [
+  "state-train",
+  "state-select",
+  "state-predict"
+ ],
+ "selection": "validation macro-F1 at multiples of 50 epochs; stop after two checkpoints without improvement; best checkpoint",
+ "epochs": 800
+}

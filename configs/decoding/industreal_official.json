@@ -1,0 +1,17 @@
+{
+  "dataset": "industreal",
+  "split": "official",
+  "observation_weight": 0.125,
+  "change_detector": {
+    "direction": "causal",
+    "inputs": "z_and_delta",
+    "window_s": 2,
+    "kappa": 4.0,
+    "epsilon": 0.01
+  },
+  "completion_rule": {
+    "lag": 3,
+    "min_run": 0,
+    "split": 0
+  }
+}

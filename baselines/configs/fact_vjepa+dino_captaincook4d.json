@@ -1,0 +1,16 @@
+{
+ "name": "fact_vjepa+dino_captaincook4d",
+ "method": "FACT",
+ "results": [
+  "CaptainCook4D"
+ ],
+ "dataset": "captaincook4d",
+ "split": "official",
+ "input": "V-JEPA+DINO",
+ "bench": "CaptainCook4D: prepare.py captaincook4d (step in progress, 10 fps), features = V-JEPA+DINO",
+ "runner": "run_fact.py",
+ "stages": [
+  "train"
+ ],
+ "selection": "best validation F1@50"
+}

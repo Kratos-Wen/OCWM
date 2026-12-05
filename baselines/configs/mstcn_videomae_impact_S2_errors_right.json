@@ -1,0 +1,20 @@
+{
+ "name": "mstcn_videomae_impact_S2_errors_right",
+ "method": "MS-TCN++",
+ "results": [
+  "IMPACT hands"
+ ],
+ "dataset": "impact",
+ "split": "S2",
+ "input": "VideoMAEv2 (released)",
+ "bench": "IMPACT split 2 hand task of the benchmark (dataset dir: TAS / ATR lists and labels of the ATR_R task), features = VideoMAEv2 (released)",
+ "runner": "run_mstcn.py",
+ "stages": [
+  "classes"
+ ],
+ "selection": "validation ATR mAP every 5 epochs, at most 800 epochs, patience 100; best weights",
+ "task": "ATR_R",
+ "split_id": 2,
+ "epochs": 800,
+ "patience": 100
+}

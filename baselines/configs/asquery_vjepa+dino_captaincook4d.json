@@ -1,0 +1,18 @@
+{
+ "name": "asquery_vjepa+dino_captaincook4d",
+ "method": "ASQuery",
+ "results": [
+  "CaptainCook4D"
+ ],
+ "dataset": "captaincook4d",
+ "split": "official",
+ "input": "V-JEPA+DINO",
+ "bench": "CaptainCook4D: prepare.py captaincook4d (step in progress, 10 fps), features = V-JEPA+DINO",
+ "runner": "run_asquery.py",
+ "stages": [
+  "train",
+  "predict"
+ ],
+ "selection": "upstream rule (best validation F1@10); schedule chosen on validation F1@10 among 25 / 50 / 100 / 200 / 400 epochs (selected: 200)",
+ "epochs": 200
+}

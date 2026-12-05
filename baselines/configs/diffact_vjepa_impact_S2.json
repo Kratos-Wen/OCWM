@@ -1,0 +1,17 @@
+{
+ "name": "diffact_vjepa_impact_S2",
+ "method": "DiffAct",
+ "results": [
+  "IMPACT state and steps"
+ ],
+ "dataset": "impact",
+ "split": "S2",
+ "input": "V-JEPA",
+ "bench": "IMPACT S2: prepare.py impact (configuration label), features = V-JEPA",
+ "runner": "run_diffact.py",
+ "stages": [
+  "train",
+  "predict"
+ ],
+ "selection": "released rule: final epoch (1,500 epochs), no validation"
+}
